@@ -1,0 +1,6 @@
+# Placeholder config (S1). Values are consumed in later steps.
+max_planner_rounds: 6
+max_executor_steps: 8
+max_total_steps: 25
+max_run_tokens: 120000
+max_run_seconds: 900
