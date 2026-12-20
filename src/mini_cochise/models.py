@@ -202,6 +202,9 @@ EventName = Literal[
 ReasoningEffort = Literal["auto", "low", "medium", "high"]
 REASONING_EFFORTS: tuple[str, ...] = ("auto", "low", "medium", "high")
 
+PermissionMode = Literal["qa", "sandbox", "full"]
+PERMISSION_MODES: tuple[str, ...] = ("qa", "sandbox", "full")
+
 
 class Event(StrictModel):
     id: str | None = None

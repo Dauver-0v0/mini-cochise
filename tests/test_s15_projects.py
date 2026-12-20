@@ -300,7 +300,8 @@ def test_project_sessions_memory_and_restart_history(tmp_path):
         assert loaded.status_code == 200
         payload = loaded.json()
         assert payload["status"] == "completed"
-        assert payload["project_id"] == pid
+        # Deleting a project detaches its sessions so /sessions/:id stays usable.
+        assert payload["project_id"] is None
         assert payload["project_name"] == "Mock Workspace"
         assert payload["events"], "events should be loaded from JSONL"
         assert payload["events"][0]["event"] == "run_start"

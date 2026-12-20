@@ -250,7 +250,12 @@ def test_approval_deny_fails_tool_without_crashing(tmp_path):
         project = _project_with_roe(client)
         session_id = client.post(
             "/api/sessions",
-            json={"project_id": project["id"], "mode": "live", "recon": False, "max_steps": 4},
+            json={
+                "project_id": project["id"],
+                "mode": "live",
+                "recon": False,
+                "max_steps": 4,
+            },
         ).json()["id"]
         pending = _wait_pending_approval(client, session_id)
         denied = client.post(
@@ -337,7 +342,13 @@ def test_default_project_roe_does_not_require_approval(tmp_path):
         assert project["roe"]["require_confirmation"] is False
         session_id = client.post(
             "/api/sessions",
-            json={"project_id": project["id"], "mode": "live", "recon": False, "max_steps": 4},
+            json={
+                "project_id": project["id"],
+                "mode": "live",
+                "permission_mode": "full",
+                "recon": False,
+                "max_steps": 4,
+            },
         ).json()["id"]
         final = _wait_terminal(client, session_id)
         assert final["status"] == "completed"

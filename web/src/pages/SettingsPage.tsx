@@ -7,6 +7,7 @@ import {
   type Settings,
   type SettingsPatch,
   type StorageInfo,
+  type StorageSource,
   type ThemeName,
 } from "../api";
 import { applyAppearance, clampFontScale, useApp } from "../state";
@@ -18,6 +19,8 @@ import {
   Feedback,
   Icon,
   LoadingBlock,
+  TermEn,
+  copyText,
   errorMessage,
   formatClock,
   formatDateTime,
@@ -31,61 +34,77 @@ type BudgetKey =
   | "max_run_tokens"
   | "max_run_seconds";
 
-const ROLES: Array<{ key: RoleKey; label: string; desc: string }> = [
+const ROLES: Array<{ key: RoleKey; label: string; en: string; desc: string }> = [
   {
     key: "planner",
-    label: "Planner",
-    desc: "规划者：拆解目标，决定每一轮调用哪些工具。",
+    label: "规划器",
+    en: "Planner",
+    desc: "规划器：拆解目标，决定每一轮调用哪些工具。",
   },
   {
     key: "executor",
-    label: "Executor",
-    desc: "执行者：根据规划调用工具并归纳返回结果。",
+    label: "执行器",
+    en: "Executor",
+    desc: "执行器：根据规划调用工具并归纳返回结果。",
   },
   {
     key: "compressor",
-    label: "Compressor",
-    desc: "压缩者：上下文过长时生成摘要，保留关键证据。",
+    label: "上下文压缩器",
+    en: "Compressor",
+    desc: "上下文压缩器：上下文过长时生成摘要，保留关键证据。",
   },
 ];
 
 const BUDGET_FIELDS: Array<{
   key: BudgetKey;
   label: string;
+  en: string;
   hint: string;
   min: number;
 }> = [
   {
     key: "max_planner_rounds",
-    label: "Planner 最大轮数",
-    hint: "单次会话中 Planner 最多规划多少轮",
+    label: "规划器最大轮数",
+    en: "Planner",
+    hint: "单次会话中规划器最多规划多少轮",
     min: 1,
   },
   {
     key: "max_executor_steps",
-    label: "Executor 最大步数",
-    hint: "单轮规划最多执行多少步工具调用",
+    label: "执行器最大步数",
+    en: "Executor",
+    hint: "单轮规划中执行器最多执行多少步工具调用",
     min: 1,
   },
   {
     key: "max_total_steps",
     label: "会话总步数上限",
+    en: "Total steps",
     hint: "整个会话累计工具调用上限",
     min: 1,
   },
   {
     key: "max_run_tokens",
     label: "单次运行 Token 上限",
-    hint: "Prompt 与 Completion Token 累计上限",
+    en: "Run tokens",
+    hint: "输入与输出 Token 累计上限",
     min: 1,
   },
   {
     key: "max_run_seconds",
     label: "单次运行时长上限（秒）",
+    en: "Run time",
     hint: "超过后后端终止本次运行",
     min: 1,
   },
 ];
+
+function storageSourceText(source?: StorageSource | string | null): string {
+  if (source === "env") return "环境变量 MINI_COCHISE_DATA_DIR";
+  if (source === "config") return "配置文件";
+  if (source === "default") return "默认路径";
+  return source || "—";
+}
 
 const THEMES: Array<{
   id: ThemeName;
@@ -198,6 +217,9 @@ export function SettingsPage() {
   const [storageSaving, setStorageSaving] = useState(false);
   const [storageSaveError, setStorageSaveError] = useState("");
   const [storageNotice, setStorageNotice] = useState("");
+  const [storageConfirmOpen, setStorageConfirmOpen] = useState(false);
+  const [storageAck, setStorageAck] = useState(false);
+  const [storageCopied, setStorageCopied] = useState(false);
   const savedRef = useRef<Settings | null>(null);
   savedRef.current = settings;
 
@@ -233,7 +255,7 @@ export function SettingsPage() {
     try {
       const info = await api.getStorage();
       setStorage(info);
-      setStorageInput(info.data_dir ?? "");
+      setStorageInput(info.pending_data_dir?.trim() || info.data_dir || "");
       setStorageSaveError("");
       setStorageNotice("");
     } catch (reason) {
@@ -252,31 +274,75 @@ export function SettingsPage() {
     setStorageSaving(true);
     setStorageSaveError("");
     setStorageNotice("");
+    const previousRunning = storage.resolved_path || storage.data_dir || "（默认）";
     try {
       const trimmed = storageInput.trim();
       const result = await api.updateStorage(trimmed);
-      setStorage((previous) =>
-        previous
-          ? {
-              ...previous,
-              data_dir: result.data_dir,
-              resolved_path: result.resolved_path,
-              source: result.source,
-              config_path: result.config_path,
-              restart_required: result.restart_required,
-            }
-          : previous,
-      );
-      setStorageInput(result.data_dir ?? "");
+      let latest: StorageInfo | null = null;
+      try {
+        latest = await api.getStorage();
+      } catch {
+        latest = null;
+      }
+      let nextResolved = result.pending_resolved_path || result.resolved_path || "";
+      let nextDir = result.pending_data_dir || result.data_dir || "";
+      if (latest) {
+        setStorage(latest);
+        nextDir = latest.pending_data_dir?.trim() || latest.data_dir || nextDir;
+        nextResolved =
+          latest.pending_resolved_path || latest.resolved_path || nextResolved;
+        setStorageInput(nextDir);
+      } else {
+        setStorage((previous) =>
+          previous
+            ? {
+                ...previous,
+                config_path: result.config_path || previous.config_path,
+                restart_required: result.restart_required,
+                pending_data_dir: result.pending_data_dir ?? result.data_dir,
+                pending_resolved_path:
+                  result.pending_resolved_path ?? result.resolved_path,
+                pending_source: result.pending_source ?? result.source,
+              }
+            : previous,
+        );
+        setStorageInput(result.pending_data_dir ?? result.data_dir ?? "");
+      }
+      setStorageConfirmOpen(false);
       setStorageNotice(
-        result.message && !result.message.includes("重启")
-          ? `已保存，重启后端后生效（${result.message}）`
-          : "已保存，重启后端后生效",
+        `已保存，重启后端后生效：重启前仍使用「${previousRunning}」，重启后切换为「${
+          nextResolved || nextDir || "—"
+        }」。旧目录数据不会自动迁移。`,
       );
     } catch (reason) {
+      setStorageConfirmOpen(false);
       setStorageSaveError(errorMessage(reason, "保存数据目录失败"));
     } finally {
       setStorageSaving(false);
+      setStorageAck(false);
+    }
+  };
+
+  const requestStorageSave = () => {
+    if (!storage || storageSaving || storage.source === "env") return;
+    const raw = storageInput.trim();
+    if (raw.includes("\u0000")) {
+      setStorageSaveError("数据目录不能包含空字符。");
+      return;
+    }
+    setStorageSaveError("");
+    setStorageAck(false);
+    setStorageConfirmOpen(true);
+  };
+
+  const copyRunningPath = async () => {
+    if (!storage) return;
+    const copied = await copyText(storage.resolved_path || "");
+    if (copied) {
+      setStorageCopied(true);
+      window.setTimeout(() => setStorageCopied(false), 2000);
+    } else {
+      setStorageSaveError("复制失败，请手动选择路径复制。");
     }
   };
 
@@ -522,17 +588,23 @@ export function SettingsPage() {
   const deletingUsedBy = deletingProvider
     ? rolesUsing(deletingProvider.id)
     : [];
-  const envLocked = storage?.source === "env";
+  const storagePendingDir = storage
+    ? storage.pending_data_dir?.trim() || storage.data_dir || ""
+    : "";
+  const storagePendingResolved = storage
+    ? storage.pending_resolved_path?.trim() || storage.resolved_path || ""
+    : "";
+  const storagePendingSource = storage
+    ? storage.pending_source ?? storage.source
+    : "default";
+  const hasPendingSwitch = Boolean(storage?.restart_required);
+  const envLocked =
+    storage?.source === "env" || storage?.pending_source === "env";
   const storageDirty = storage
-    ? storageInput.trim() !== (storage.data_dir ?? "")
+    ? storageInput.trim() !== storagePendingDir.trim()
     : false;
-  const storageSourceLabel = !storage
-    ? "—"
-    : storage.source === "env"
-      ? "环境变量 MINI_COCHISE_DATA_DIR"
-      : storage.source === "config"
-        ? `配置文件 ${storage.config_path || "configs/storage.json"}`
-        : "默认路径";
+  const storageTargetPreview =
+    storageInput.trim() || storage?.default_path || "默认目录";
 
   return (
     <div className="page settings-page">
@@ -541,8 +613,7 @@ export function SettingsPage() {
           <p className="eyebrow">系统 · Settings</p>
           <h1>设置</h1>
           <p className="page-sub">
-            管理模型供应商、角色分配、预算上限、默认模式与外观。基础设置通过 PUT /api/settings
-            保存；供应商增删改与测试连接即时生效。
+            管理模型供应商、角色分配、预算上限、默认模式、外观与数据目录。页面底部的「保存设置」保存基础设置；供应商增删改与测试连接即时生效；数据目录在卡片内单独保存并需重启后端生效。
           </p>
         </div>
       </header>
@@ -553,7 +624,7 @@ export function SettingsPage() {
           <span
             className={`badge ${settings.live_configured ? "badge--ok" : "badge--warn"}`}
           >
-            Live 实时配置：{settings.live_configured ? "已就绪" : "未就绪"}
+            实时检测配置：{settings.live_configured ? "已就绪" : "未就绪"}
           </span>
           <span
             className={`badge ${
@@ -580,7 +651,7 @@ export function SettingsPage() {
           </div>
           <div>
             <span>默认会话模式</span>
-            <strong>{form.default_mode === "live" ? "实时 live" : "模拟 mock"}</strong>
+            <strong>{form.default_mode === "live" ? "实时检测" : "模拟演示"}</strong>
           </div>
           <div>
             <span>新项目默认审批</span>
@@ -593,10 +664,24 @@ export function SettingsPage() {
       <section className="card settings-section" aria-labelledby="storage-title">
         <div className="section-head">
           <div>
-            <h2 id="storage-title">数据目录</h2>
+            <h2 id="storage-title">
+              数据目录
+              {envLocked ? (
+                <span
+                  className="pill pill--warn storage-lock"
+                  title="由环境变量 MINI_COCHISE_DATA_DIR 控制；请修改环境变量并重启后端"
+                >
+                  由环境变量控制
+                </span>
+              ) : null}
+              {hasPendingSwitch ? (
+                <span className="pill pill--accent storage-lock">待重启生效</span>
+              ) : null}
+            </h2>
             <p className="card__sub">
-              项目、会话、报告、设置与资产数据库的存放根目录。解析顺序：环境变量
-              MINI_COCHISE_DATA_DIR &gt; 配置文件 data_dir &gt; 默认 logs；相对路径相对项目根目录解析，修改后重启后端生效。
+              项目、会话、报告、设置、资产数据库与供应商密钥的存放根目录。解析顺序：环境变量
+              MINI_COCHISE_DATA_DIR &gt; 配置文件 data_dir &gt; 默认 logs；相对路径相对项目根目录解析，修改后重启后端生效。所有项目共用该数据目录，0.6.1
+              不提供项目级存储目录。
             </p>
           </div>
         </div>
@@ -609,27 +694,129 @@ export function SettingsPage() {
           />
         ) : storage ? (
           <>
-            <div className="info-grid info-grid--four">
-              <div>
-                <span>当前 data_dir</span>
-                <code>{storage.data_dir || "（默认）"}</code>
+            <Feedback kind="info">
+              <strong>切换目录不会自动迁移旧数据；</strong>
+              项目、会话、资产库、供应商配置与密钥都在数据目录内（
+              <code>workspace/settings.json</code>、<code>workspace/secrets.json</code>
+              ）。保存新目录后，旧目录文件仍留在原路径，需要手动复制；新目录初始为空，需要重新配置模型供应商与密钥。
+            </Feedback>
+
+            <div className="storage-state-grid">
+              <div className="storage-state storage-state--running">
+                <span className="storage-state__label">正在使用的目录（当前运行值）</span>
+                <code className="storage-state__path">
+                  {storage.resolved_path || "—"}
+                </code>
+                <div className="storage-state__meta">
+                  <span>
+                    配置值：<code>{storage.data_dir || "（默认）"}</code>
+                  </span>
+                  <span className="pill" title="source">
+                    {storageSourceText(storage.source)}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--ghost"
+                    onClick={() => void copyRunningPath()}
+                  >
+                    <Icon name="copy" size={15} />
+                    {storageCopied ? "已复制" : "复制路径"}
+                  </button>
+                </div>
               </div>
-              <div>
-                <span>解析后路径 resolved_path</span>
-                <code>{storage.resolved_path || "—"}</code>
-              </div>
-              <div>
-                <span>默认路径 default_path</span>
-                <code>{storage.default_path || "—"}</code>
-              </div>
-              <div>
-                <span>来源 source</span>
-                <strong>{storageSourceLabel}</strong>
-              </div>
+              {hasPendingSwitch ? (
+                <div className="storage-state storage-state--pending" role="status">
+                  <span className="storage-state__label">
+                    重启后切换为
+                    <span className="pill pill--warn">待重启</span>
+                  </span>
+                  <code className="storage-state__path">
+                    {storagePendingResolved || "—"}
+                  </code>
+                  <div className="storage-state__meta">
+                    <span>
+                      待生效配置值：<code>{storagePendingDir || "（默认）"}</code>
+                    </span>
+                    <span className="pill" title="pending_source">
+                      {storageSourceText(storagePendingSource)}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
             </div>
+
+            <details className="storage-advanced">
+              <summary>高级信息</summary>
+              <div className="info-grid info-grid--four">
+                <div>
+                  <span>默认目录（default_path）</span>
+                  <code>{storage.default_path || "—"}</code>
+                </div>
+                <div>
+                  <span>当前来源（source）</span>
+                  <strong>{storageSourceText(storage.source)}</strong>
+                </div>
+                <div>
+                  <span>待生效来源（pending_source）</span>
+                  <strong>{storageSourceText(storagePendingSource)}</strong>
+                </div>
+                <div>
+                  <span>配置文件（config_path）</span>
+                  <code>{storage.config_path || "configs/storage.json"}</code>
+                </div>
+              </div>
+            </details>
+
+            <details className="storage-structure">
+              <summary>数据目录里有什么</summary>
+              <p className="muted">
+                所有项目共用同一个数据目录（<code>workspace/projects/&lt;project_id&gt;.json</code>
+                ）；0.6.1 不提供项目级存储目录，也没有自动迁移/打开子目录按钮。
+              </p>
+              <ul className="storage-structure__list">
+                <li>
+                  <code>sessions/</code>
+                  <span>每个会话的 JSONL 事件、工具调用与审批记录</span>
+                </li>
+                <li>
+                  <code>workspace/projects/</code>
+                  <span>项目名称、目标、scope、RoE、跨会话记忆（所有项目共用）</span>
+                </li>
+                <li>
+                  <code>workspace/sessions/</code>
+                  <span>会话状态、消息、审批、复核</span>
+                </li>
+                <li>
+                  <code>workspace/reports/</code>
+                  <span>报告 JSON / Markdown</span>
+                </li>
+                <li>
+                  <code>workspace/settings.json</code>
+                  <span>模型供应商、角色分配、预算、默认模式（含供应商 Base URL）</span>
+                </li>
+                <li className="is-sensitive">
+                  <code>workspace/secrets.json</code>
+                  <span>各供应商 API Key —— 勿分享或公开备份</span>
+                  <span className="pill pill--bad">敏感</span>
+                </li>
+                <li>
+                  <code>assets.sqlite3</code>
+                  <span>资产台账：资产、关系、观察与证据</span>
+                </li>
+                <li>
+                  <code>ui_settings.json</code>
+                  <span>界面主题、字号缓存</span>
+                </li>
+                <li>
+                  <code>*.jsonl / lab.jsonl</code>
+                  <span>历史运行与实验日志</span>
+                </li>
+              </ul>
+            </details>
+
             <div className="field">
               <label className="field__label" htmlFor="storage-data-dir">
-                修改数据目录
+                修改数据目录（保存后需重启后端）
               </label>
               <div className="input-with-action">
                 <input
@@ -644,6 +831,11 @@ export function SettingsPage() {
                   placeholder={`留空使用默认：${storage.default_path}`}
                   disabled={envLocked || storageSaving}
                   aria-describedby="storage-data-dir-hint"
+                  title={
+                    envLocked
+                      ? "由环境变量 MINI_COCHISE_DATA_DIR 控制"
+                      : "相对路径相对项目根目录解析；不支持 UNC 路径、盘符根目录或系统目录"
+                  }
                 />
                 <button
                   type="button"
@@ -654,15 +846,27 @@ export function SettingsPage() {
                     setStorageNotice("");
                   }}
                   disabled={envLocked || storageSaving || storageInput === ""}
+                  title={
+                    envLocked
+                      ? "由环境变量 MINI_COCHISE_DATA_DIR 控制"
+                      : "填入默认目录；仍需点击「保存数据目录」并在确认后重启生效"
+                  }
                 >
-                  恢复默认
+                  填入默认目录
                 </button>
                 <button
                   type="button"
                   className="btn btn--primary"
-                  onClick={() => void saveStorage()}
+                  onClick={requestStorageSave}
                   disabled={envLocked || storageSaving || !storageDirty}
                   aria-busy={storageSaving}
+                  title={
+                    envLocked
+                      ? "由环境变量 MINI_COCHISE_DATA_DIR 控制"
+                      : !storageDirty
+                        ? "当前输入与已保存的配置一致"
+                        : "保存前会再次确认"
+                  }
                 >
                   <Icon name={storageSaving ? "refresh" : "check"} size={18} />
                   {storageSaving ? "正在保存…" : "保存数据目录"}
@@ -671,11 +875,11 @@ export function SettingsPage() {
               {envLocked ? (
                 <p className="field__hint" id="storage-data-dir-hint">
                   当前由环境变量 <code>MINI_COCHISE_DATA_DIR</code>{" "}
-                  控制，输入框已锁定；请修改环境变量并重启后端。
+                  控制，输入框与按钮已锁定；请修改环境变量并重启后端。
                 </p>
               ) : (
                 <p className="field__hint" id="storage-data-dir-hint">
-                  留空并保存表示恢复默认路径；保存后需重启后端才能生效。
+                  留空并保存表示恢复默认路径；保存前会弹出确认，保存后需重启后端才能生效，且不会自动迁移旧数据。
                   {storage.config_path ? (
                     <>
                       {" "}
@@ -693,7 +897,8 @@ export function SettingsPage() {
             ) : null}
             {storage.restart_required && !storageNotice ? (
               <Feedback kind="info">
-                已保存的数据目录配置与当前运行目录不一致：重启后端后切换到新目录。
+                已保存的数据目录配置与当前运行目录不一致：重启后端后才会切换到新目录；重启前继续使用「
+                {storage.resolved_path || storage.data_dir}」，数据不会自动迁移。
               </Feedback>
             ) : null}
           </>
@@ -725,7 +930,7 @@ export function SettingsPage() {
           <EmptyBlock
             icon="plug"
             title="还没有模型供应商"
-            detail="点击右上角「新增供应商」，填写名称、Base URL、API Key 与模型列表，即可为 Planner / Executor / Compressor 分别分配模型。"
+            detail="点击右上角「新增供应商」，填写名称、Base URL、API Key 与模型列表，即可为规划器 / 执行器 / 上下文压缩器分别分配模型。"
           >
             <button
               type="button"
@@ -854,7 +1059,7 @@ export function SettingsPage() {
           <div>
             <h2 id="roles-title">角色分配</h2>
             <p className="card__sub">
-              Planner、Executor、Compressor 各自选择供应商与模型，可来自不同厂商。修改后点击页面底部「保存设置」生效。
+              为规划器 / 执行器 / 上下文压缩器分别选择供应商与模型，可来自不同厂商。修改后点击页面底部「保存设置」生效。
             </p>
           </div>
         </div>
@@ -870,7 +1075,9 @@ export function SettingsPage() {
             return (
               <div className="role-card" key={role.key}>
                 <div className="role-card__head">
-                  <h3>{role.label}</h3>
+                  <h3 title={role.en}>
+                    {role.label} <TermEn>{role.en}</TermEn>
+                  </h3>
                   <p>{role.desc}</p>
                 </div>
                 <div className="role-card__fields">
@@ -888,7 +1095,7 @@ export function SettingsPage() {
                         setRoleProvider(role.key, event.target.value)
                       }
                     >
-                      <option value="">未指定（回退 .env 配置）</option>
+                      <option value="">未指定（使用默认模型配置）</option>
                       {providers.map((item) => (
                         <option key={item.id} value={item.id}>
                           {item.name}
@@ -931,7 +1138,7 @@ export function SettingsPage() {
                       <code>{assignment.model || "未选择模型"}</code>
                     </>
                   ) : (
-                    "当前未指定供应商，使用 .env 回退配置。"
+                    "当前未指定供应商，使用默认模型配置（回退到 configs/eval.yaml / 环境变量）。"
                   )}
                 </p>
                 {assignment.provider_id && !provider ? (
@@ -957,7 +1164,7 @@ export function SettingsPage() {
           {BUDGET_FIELDS.map((field) => (
             <div className="field" key={field.key}>
               <label className="field__label" htmlFor={`budget-${field.key}`}>
-                {field.label}
+                {field.label} <TermEn>{field.en}</TermEn>
               </label>
               <input
                 id={`budget-${field.key}`}
@@ -1100,7 +1307,7 @@ export function SettingsPage() {
           <span>
             <strong>新项目默认开启工具审批</strong>
             <small>
-              新建项目未单独设置 RoE 时，执行 run_shell 等确认工具前在对话里请求 Allow / Deny。
+              新建项目表单的审批复选框初始值来自这里；沙箱会话执行 run_shell 等确认工具前会在对话里请求允许 / 拒绝。
             </small>
           </span>
         </label>
@@ -1128,7 +1335,7 @@ export function SettingsPage() {
               有未保存的修改
             </span>
           ) : (
-            <span className="muted">当前显示已保存的设置</span>
+            <span className="muted">当前显示已保存的设置（数据目录单独保存）</span>
           )}
         </div>
         <div className="settings-savebar__actions">
@@ -1153,6 +1360,81 @@ export function SettingsPage() {
         </div>
       </div>
 
+      <Modal
+        open={storageConfirmOpen}
+        title="切换数据目录？"
+        size="sm"
+        onClose={() => {
+          if (!storageSaving) setStorageConfirmOpen(false);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setStorageConfirmOpen(false)}
+              disabled={storageSaving}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => void saveStorage()}
+              disabled={storageSaving || !storageAck}
+              aria-busy={storageSaving}
+            >
+              <Icon name={storageSaving ? "refresh" : "check"} size={18} />
+              {storageSaving ? "正在保存…" : "确认保存（重启后生效）"}
+            </button>
+          </>
+        }
+      >
+        <div className="storage-confirm">
+          <p>
+            <span>正在使用：</span>
+            <code>{storage?.resolved_path || "—"}</code>
+          </p>
+          <p>
+            <span>重启后切换为：</span>
+            <code>{storageTargetPreview}</code>
+          </p>
+          <Feedback kind="info">
+            <ul className="storage-confirm__list">
+              <li>
+                <strong>不会自动迁移旧数据：</strong>旧目录文件仍留在原路径，可手动复制到新目录。
+              </li>
+              <li>
+                新目录初始为空：项目、会话、资产库需要重新创建或手动复制。
+              </li>
+              <li>
+                项目 / 会话 / 资产库 / 供应商配置与密钥都在数据目录内（
+                <code>workspace/settings.json</code>、<code>workspace/secrets.json</code>
+                ）；切换后需要在新目录重新配置模型供应商与密钥。
+              </li>
+              <li>保存后必须重启后端才会切换到新目录。</li>
+            </ul>
+          </Feedback>
+          <label className="checkbox-field" htmlFor="storage-confirm-ack">
+            <input
+              id="storage-confirm-ack"
+              type="checkbox"
+              checked={storageAck}
+              onChange={(event) => setStorageAck(event.target.checked)}
+              disabled={storageSaving}
+            />
+            <span>
+              <strong>我已了解：切换目录不会自动迁移旧数据</strong>
+            </span>
+          </label>
+          {storageSaveError ? (
+            <p className="form-error" role="alert">
+              {storageSaveError}
+            </p>
+          ) : null}
+        </div>
+      </Modal>
+
       <ProviderFormModal
         open={providerModal.open}
         editing={providerModal.editing}
@@ -1164,7 +1446,9 @@ export function SettingsPage() {
         open={Boolean(deletingProvider)}
         title="删除供应商"
         size="sm"
-        onClose={() => setDeletingProvider(null)}
+        onClose={() => {
+          if (!deleteBusy) setDeletingProvider(null);
+        }}
         footer={
           <>
             <button

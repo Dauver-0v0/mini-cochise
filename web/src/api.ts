@@ -1,9 +1,10 @@
 /**
- * Mini Cochise 0.6.0 API client + shared types.
- * Field names follow docs/0.6.0-api-contract.md strictly (0.5.0 compatible).
+ * Mini Cochise 0.6.1 API client + shared types.
+ * Field names follow docs/0.6.1-api-contract.md (0.6.0 / 0.5.0 compatible).
  */
 
 export type SessionMode = "mock" | "live";
+export type PermissionMode = "qa" | "sandbox" | "full";
 export type ReasoningEffort = "auto" | "low" | "medium" | "high";
 export type SessionStatus =
   | "pending"
@@ -171,6 +172,9 @@ export interface SessionRecord {
   updated_at?: string | null;
   team_enabled?: boolean;
   reasoning_effort?: ReasoningEffort;
+  /* 0.6.1 additions */
+  permission_mode?: PermissionMode;
+  roe?: RoePolicy;
 }
 
 export interface SessionCreateInput {
@@ -185,6 +189,8 @@ export interface SessionCreateInput {
   title?: string;
   team_enabled?: boolean;
   reasoning_effort?: ReasoningEffort;
+  /** 0.6.1: defaults to "sandbox" on the backend when omitted. */
+  permission_mode?: PermissionMode;
 }
 
 export interface SessionPatch {
@@ -203,6 +209,8 @@ export interface ForkSessionInput {
 export interface MessageResponse {
   queued: boolean;
   follow_up: boolean;
+  /** 0.6.1: read-only answer returned by qa sessions. */
+  answer?: string;
   message?: ChatMessage;
   session: SessionRecord;
 }
@@ -364,6 +372,7 @@ export interface SettingsPatch {
 export type StorageSource = "env" | "config" | "default";
 
 export interface StorageInfo {
+  /** Currently running (import-time) data directory. */
   data_dir: string;
   resolved_path: string;
   default_path: string;
@@ -371,6 +380,10 @@ export interface StorageInfo {
   config_path: string;
   executable: string;
   restart_required: boolean;
+  /* 0.6.1 pending (configured, effective after restart) view */
+  pending_data_dir?: string;
+  pending_resolved_path?: string;
+  pending_source?: StorageSource;
 }
 
 export interface StorageUpdateResult {
@@ -380,6 +393,9 @@ export interface StorageUpdateResult {
   config_path: string;
   restart_required: boolean;
   message: string;
+  pending_data_dir?: string;
+  pending_resolved_path?: string;
+  pending_source?: StorageSource;
 }
 
 /* ------------------------------------------------------------------ */
@@ -446,6 +462,28 @@ export interface ToolToggleResult {
   kind: "builtin" | "external";
   enabled: boolean;
   manifest?: ExternalTool;
+}
+
+/* 0.6.1 tool classification */
+
+export interface UnsupportedToolCategory {
+  id: string;
+  label: string;
+  reason: string;
+}
+
+export type AgentToolItem = string | Record<string, unknown>;
+
+export interface ToolsResponse {
+  tools: ToolInfo[];
+  external_tools?: ExternalTool[];
+  planner_tools?: Array<Record<string, unknown>>;
+  groups?: {
+    builtin?: ToolInfo[];
+    plugins?: ExternalTool[];
+  };
+  unsupported?: UnsupportedToolCategory[];
+  agent_tools?: AgentToolItem[];
 }
 
 export interface OnboardingJob {
@@ -764,11 +802,7 @@ export const api = {
   /* ---------------- tools ---------------- */
   getTools: () => request<{ tools: ToolInfo[] }>("/api/tools"),
   getToolsWithExternal: () =>
-    request<{
-      tools: ToolInfo[];
-      external_tools: ExternalTool[];
-      planner_tools: Array<Record<string, unknown>>;
-    }>("/api/tools"),
+    request<ToolsResponse>("/api/tools"),
   onboardTool: (repoUrl: string) =>
     request<{ job_id: string; status: string }>("/api/tools/from-github", {
       method: "POST",

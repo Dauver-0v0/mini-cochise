@@ -109,7 +109,8 @@ function ProjectCard({
 
 export function HomePage() {
   const navigate = useNavigate();
-  const { workspace, setWorkspace, rememberContext, lastProjectId } = useApp();
+  const { workspace, setWorkspace, rememberContext, lastProjectId, settings } =
+    useApp();
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -123,6 +124,7 @@ export function HomePage() {
   const [scopeText, setScopeText] = useState("");
   const [instructions, setInstructions] = useState("");
   const [requireConfirm, setRequireConfirm] = useState(false);
+  const [approvalTouched, setApprovalTouched] = useState(false);
   const [formError, setFormError] = useState("");
   const [creating, setCreating] = useState(false);
 
@@ -156,6 +158,12 @@ export function HomePage() {
   useEffect(() => {
     void loadProjects();
   }, [loadProjects]);
+
+  /* E-01: follow settings.approval_default until the user edits the checkbox. */
+  useEffect(() => {
+    if (approvalTouched || !settings) return;
+    setRequireConfirm(Boolean(settings.approval_default));
+  }, [settings, approvalTouched]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -335,7 +343,11 @@ export function HomePage() {
                 required
               />
             </Field>
-            <Field label="目标 URL" htmlFor="project-target" hint="留空则使用 P01 模拟演示任务。">
+            <Field
+              label="目标 URL"
+              htmlFor="project-target"
+              hint="留空时新建会话遵循「设置 → 默认会话模式」（实时或模拟）；填写目标时固定为实时会话。"
+            >
               <input
                 id="project-target"
                 type="url"
@@ -376,11 +388,16 @@ export function HomePage() {
                 id="project-approval"
                 type="checkbox"
                 checked={requireConfirm}
-                onChange={(event) => setRequireConfirm(event.target.checked)}
+                onChange={(event) => {
+                  setApprovalTouched(true);
+                  setRequireConfirm(event.target.checked);
+                }}
               />
               <span>
-                <strong>开启工具审批</strong>
-                <small>执行确认列表中的工具（默认 run_shell）前，在对话里请求 Allow / Deny。</small>
+                <strong>开启工具审批（沙箱模式）</strong>
+                <small>
+                  新项目默认值来自「设置 → 新项目默认开启工具审批」；沙箱会话执行确认列表中的工具（默认 run_shell）前，会在对话里请求允许 / 拒绝。
+                </small>
               </span>
             </label>
             {formError ? (

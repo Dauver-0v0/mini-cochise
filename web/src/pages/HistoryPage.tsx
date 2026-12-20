@@ -24,6 +24,7 @@ import {
   formatDuration,
   shortId,
 } from "../components/ui";
+import { isQaSession, stopReasonLabel } from "../labels";
 
 type TabId = "sessions" | "records" | "failures" | "knowledge";
 
@@ -217,16 +218,22 @@ export function HistoryPage() {
                           {session.project_name ? `${session.project_name} · ` : ""}
                           {session.task_title || session.task_id}
                         </h3>
-                        <StatusPill status={session.status} />
+                        {isQaSession(session) ? (
+                          <span className="pill pill--ok">问答会话</span>
+                        ) : (
+                          <StatusPill status={session.status} />
+                        )}
                         <span className="pill">
-                          {session.mode === "live" ? "实时 Live" : "模拟 Mock"}
+                          {session.mode === "live" ? "实时检测" : "模拟演示"}
                         </span>
                         {session.parent_session_id ? (
                           <span className="pill pill--accent">续跑</span>
                         ) : null}
                       </div>
                       <p className="history-card__summary">
-                        {session.summary || session.stop_reason || "暂无摘要"}
+                        {session.summary ||
+                          stopReasonLabel(session.stop_reason) ||
+                          "暂无摘要"}
                       </p>
                       <div className="history-card__meta">
                         <span>会话 {shortId(session.id, 12)}</span>
@@ -234,7 +241,7 @@ export function HistoryPage() {
                         <span>创建于 {formatDateTime(session.created_at)}</span>
                         <span>
                           {session.steps_used} 步 · {session.tool_calls} 次工具 ·{" "}
-                          {session.total_tokens} tokens · {session.event_count} 事件 ·{" "}
+                          {session.total_tokens} Token · {session.event_count} 事件 ·{" "}
                           {formatDuration(session.duration_s)}
                         </span>
                       </div>
@@ -329,7 +336,8 @@ export function HistoryPage() {
                             {record.task_id} / {record.system || "run"}
                           </h3>
                           <span className={`pill pill--${recordTone(record)}`}>
-                            {record.stop_reason || (record.success ? "success" : "failed")}
+                            {stopReasonLabel(record.stop_reason) ||
+                              (record.success ? "成功" : "失败")}
                           </span>
                           <span className="pill pill--accent">{record.kind}</span>
                         </div>
@@ -375,7 +383,9 @@ export function HistoryPage() {
                         <h3>
                           {failure.task_id} / {failure.failure_type}
                         </h3>
-                        <span className="pill pill--bad">{failure.stop_reason || "failed"}</span>
+                        <span className="pill pill--bad">
+                          {stopReasonLabel(failure.stop_reason) || "失败"}
+                        </span>
                         <span className="pill">{failure.system || "run"}</span>
                       </div>
                       <p className="history-card__summary">{failure.reason || "暂无原因说明"}</p>

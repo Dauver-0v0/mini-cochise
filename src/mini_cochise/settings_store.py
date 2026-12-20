@@ -22,6 +22,7 @@ from .storage import (
     atomic_write_json,
     read_json,
     redact_text,
+    restrict_file_permissions,
     secret_values_from_env,
     utc_now_iso,
 )
@@ -189,6 +190,7 @@ class SettingsStore:
 
     def _save_secrets(self, secrets: dict[str, str]) -> None:
         atomic_write_json(self.secrets_path, secrets)
+        restrict_file_permissions(self.secrets_path)
 
     def _public_provider(
         self, provider: dict[str, Any], secrets: dict[str, str]

@@ -47,6 +47,110 @@ def resolve_data_dir(value: str, root: Path | str | None = None) -> Path:
     return candidate.resolve()
 
 
+_SOURCE_DIRS = {
+    "src",
+    "web",
+    "tasks",
+    "configs",
+    "docs",
+    ".git",
+    "tests",
+    "scripts",
+    "eval",
+    "lab",
+    ".github",
+    "release",
+}
+
+
+def validate_data_dir(
+    value: str, *, root: Path | str | None = None
+) -> Path:
+    """Validate a candidate data directory before it is persisted."""
+
+    if not isinstance(value, str) or "\x00" in value:
+        raise StorageError("invalid_data_dir", "data_dir 包含非法字符")
+    raw = value.strip()
+    if not raw:
+        raise StorageError("invalid_data_dir", "data_dir 不能为空")
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        raise StorageError("invalid_data_dir", "data_dir 不支持 UNC/网络共享路径")
+    base = Path(root).resolve() if root is not None else PROJECT_ROOT
+    candidate = resolve_data_dir(raw, base)
+    if candidate == candidate.parent or len(candidate.parts) <= 1:
+        raise StorageError("invalid_data_dir", "data_dir 不能是磁盘根目录")
+    if candidate.drive.startswith("\\\\") or str(candidate).startswith("\\\\"):
+        raise StorageError("invalid_data_dir", "data_dir 不支持 UNC/网络共享路径")
+    if candidate.exists() and not candidate.is_dir():
+        raise StorageError("invalid_data_dir", "data_dir 必须指向目录而非文件")
+
+    if os.name == "nt":
+        system_roots: list[Path] = []
+        for key in (
+            "SystemRoot",
+            "windir",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ):
+            raw_root = os.environ.get(key)
+            if raw_root:
+                try:
+                    system_roots.append(Path(raw_root).resolve())
+                except OSError:
+                    pass
+        system_drive = os.environ.get("SystemDrive") or candidate.drive or "C:"
+        for relative in (
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+        ):
+            try:
+                system_roots.append(Path(f"{system_drive}\\{relative}").resolve())
+            except OSError:
+                pass
+        for sys_root in dict.fromkeys(system_roots):
+            try:
+                candidate.relative_to(sys_root)
+            except ValueError:
+                continue
+            raise StorageError(
+                "invalid_data_dir",
+                f"data_dir 不能位于系统目录: {sys_root}",
+            )
+        try:
+            users_root = Path(f"{system_drive}\\Users").resolve()
+        except OSError:
+            users_root = None
+        if users_root is not None:
+            if candidate == users_root:
+                raise StorageError("invalid_data_dir", "data_dir 不能是 Users 根目录")
+            try:
+                rel_users = candidate.relative_to(users_root)
+            except ValueError:
+                rel_users = None
+            if rel_users is not None and len(rel_users.parts) <= 1:
+                # C:\Users\<name> itself is also too broad; deeper folders are fine.
+                raise StorageError(
+                    "invalid_data_dir", "data_dir 不能直接使用用户主目录，请选择其子目录"
+                )
+
+    try:
+        relative = candidate.relative_to(base)
+    except ValueError:
+        relative = None
+    if relative is not None:
+        if relative == Path("."):
+            raise StorageError("invalid_data_dir", "data_dir 不能是项目根目录")
+        if relative.parts and relative.parts[0].lower() in _SOURCE_DIRS:
+            raise StorageError(
+                "invalid_data_dir",
+                f"data_dir 不能位于项目源码子目录: {relative.parts[0]}",
+            )
+    return candidate
+
+
 def project_relative(path: Path | str, root: Path | str | None = None) -> str:
     base = Path(root).resolve() if root is not None else PROJECT_ROOT.resolve()
     try:
@@ -130,6 +234,9 @@ def storage_info() -> dict[str, Any]:
         "resolved_path": str(DATA_DIR),
         "default_path": str(DEFAULT_RESOLVED),
         "source": DATA_DIR_SOURCE,
+        "pending_data_dir": live["data_dir"],
+        "pending_resolved_path": str(live["resolved_path"]),
+        "pending_source": live["source"],
         "config_path": project_relative(STORAGE_CONFIG_PATH),
         "executable": sys.executable,
         "restart_required": bool(restart_required),
@@ -156,6 +263,8 @@ def update_storage_setting(
         raise StorageError("invalid_data_dir", "data_dir 不能包含空字符")
     base = Path(root) if root is not None else PROJECT_ROOT
     cfg_path = Path(config_path) if config_path is not None else STORAGE_CONFIG_PATH
+    if raw:
+        validate_data_dir(raw, root=base)
     existing = read_json(cfg_path, {})
     config = dict(existing) if isinstance(existing, dict) else {}
     if not raw:
@@ -172,6 +281,9 @@ def update_storage_setting(
             "data_dir": "logs",
             "resolved_path": str(resolve_data_dir("logs", base)),
             "source": "default",
+            "pending_data_dir": "logs",
+            "pending_resolved_path": str(resolve_data_dir("logs", base)),
+            "pending_source": "default",
             "config_path": project_relative(cfg_path, base),
             "restart_required": True,
             "message": "已恢复默认数据目录，重启后端后生效",
@@ -182,6 +294,9 @@ def update_storage_setting(
         "data_dir": raw,
         "resolved_path": str(resolve_data_dir(raw, base)),
         "source": "config",
+        "pending_data_dir": raw,
+        "pending_resolved_path": str(resolve_data_dir(raw, base)),
+        "pending_source": "config",
         "config_path": project_relative(cfg_path, base),
         "restart_required": True,
         "message": "数据目录已保存，重启后端后生效",

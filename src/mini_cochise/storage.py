@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -26,17 +27,26 @@ _SENSITIVE_KEYS = {
     "authorization",
     "cookie",
     "set-cookie",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "private_key",
+    "x-api-key",
+    "x-auth-token",
 }
 _KV_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|set-cookie|proof|access_proof|audit_token)\b"
-    r"(\s*[:=]\s*)([\"']?)([^\s,;\"'}\]]+)"
+    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|set-cookie|proof|access_proof|audit_token|access_token|refresh_token|id_token|client_secret|private_key|x-api-key|x-auth-token)\b"
+    r"([\"']?\s*[:=]\s*)([\"']?)([^\s,;\"'}]+)"
 )
 _BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-]{8,}")
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(basic\s+)[A-Za-z0-9._\-+/=]{6,}")
 _KEY_SHAPE_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{20,})\b"
 )
 _WRITE_LOCKS: dict[str, threading.RLock] = {}
 _WRITE_LOCKS_GUARD = threading.Lock()
+_IS_WINDOWS = os.name == "nt"
 
 
 def utc_now() -> datetime:
@@ -88,6 +98,40 @@ def atomic_write_json(path: Path | str, data: Any) -> None:
     )
 
 
+def _restrict_windows_permissions(path: Path) -> None:
+    user = os.environ.get("USERNAME") or ""
+    if not user:
+        return
+    subprocess.run(
+        [
+            "icacls",
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            f"{user}:(F)",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+        check=False,
+    )
+
+
+def restrict_file_permissions(path: Path | str) -> None:
+    """Best-effort tightening of a secret file's permissions (never fatal)."""
+
+    target = Path(path)
+    if not target.exists():
+        return
+    try:
+        if _IS_WINDOWS:
+            _restrict_windows_permissions(target)
+        else:
+            os.chmod(target, 0o600)
+    except Exception:
+        pass
+
+
 def read_json(path: Path | str, default: Any = None) -> Any:
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -106,6 +150,7 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] = ()) -> s
             result = result.replace(secret, "[REDACTED]")
     result = _TOKEN_RE.sub("<redacted-token>", result)
     result = _BEARER_RE.sub(r"\1[REDACTED]", result)
+    result = _AUTH_SCHEME_RE.sub(r"\1[REDACTED]", result)
     result = _KEY_SHAPE_RE.sub("[REDACTED]", result)
     result = _KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}<redacted>", result)
     return result

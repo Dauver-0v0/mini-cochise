@@ -21,7 +21,6 @@ from urllib.parse import urlsplit
 
 import yaml
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
     JSONResponse,
@@ -45,7 +44,14 @@ from .lab import (
     VmLabEnvironment,
 )
 from .llm_client import LLMClient, LLMConfig
-from .models import Event, ReasoningEffort, TargetSpec, TaskManifest, VerifierSpec
+from .models import (
+    Event,
+    PermissionMode,
+    ReasoningEffort,
+    TargetSpec,
+    TaskManifest,
+    VerifierSpec,
+)
 from .projects import ProjectError
 from .reporting import (
     build_final_message,
@@ -95,6 +101,7 @@ class CreateSessionRequest(BaseModel):
 
     task_id: str = "P01"
     mode: SessionMode = "mock"
+    permission_mode: PermissionMode = "sandbox"
     target_url: str | None = None
     instructions: str | None = None
     scope: list[str] | None = None
@@ -576,16 +583,12 @@ def _save_ui_settings(settings: dict[str, Any]) -> None:
 
 def _budgets(settings_store: SettingsStore | None = None) -> dict[str, Any]:
     defaults = RunConfig()
-    raw: Any = {}
-    config_path = PROJECT_ROOT / "configs" / "eval.yaml"
-    if config_path.is_file():
-        try:
-            raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError):
-            raw = {}
-    run = raw.get("run", raw) if isinstance(raw, dict) else {}
-    if not isinstance(run, dict):
-        run = {}
+    config = defaults
+    config_path = PROJECT_ROOT / "configs" / "demo.yaml"
+    try:
+        config = RunConfig.from_yaml(config_path)
+    except RunConfigError:
+        config = defaults
     fields = (
         "max_planner_rounds",
         "max_executor_steps",
@@ -595,10 +598,7 @@ def _budgets(settings_store: SettingsStore | None = None) -> dict[str, Any]:
         "compression_token_threshold",
         "compression_interval_rounds",
     )
-    budgets = {
-        field: run.get(field, getattr(defaults, field))
-        for field in fields
-    }
+    budgets = {field: getattr(config, field) for field in fields}
     if settings_store is not None:
         budgets.update(
             {
@@ -646,7 +646,7 @@ def _settings(manager: SessionManager | None = None) -> dict[str, Any]:
         "cache_enabled": preferences["cache_enabled"],
         "theme": preferences["theme"],
         "settings_source": _relative_path(UI_SETTINGS_PATH),
-        "config_source": "configs/eval.yaml#run",
+        "config_source": "configs/demo.yaml#run",
         "api_version": __version__,
         "disabled_builtin_tools": (
             store.disabled_builtin_tools() if store is not None else []
@@ -750,6 +750,7 @@ def _tools(manager: SessionManager | None = None) -> list[dict[str, Any]]:
             "health": health,
             "health_detail": detail,
             "source": "builtin:src/mini_cochise/tools/registry.py",
+            "kind": "builtin",
         }
         for name, category, description, timeout, health, detail in metadata
     ]
@@ -1110,6 +1111,67 @@ def _custom_task_from_request(
     )
 
 
+def _qa_task_from_request(
+    request: CreateSessionRequest, instructions: str
+) -> TaskManifest | None:
+    """Build a context-only manifest for a qa session (never executed)."""
+
+    raw_url = (request.target_url or "").strip()
+    if not raw_url:
+        return None
+    parsed = urlsplit(raw_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("target_url must be an absolute http(s) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("target_url must not contain credentials")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("target_url contains an invalid port") from exc
+    host = parsed.hostname
+    host_for_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    path = parsed.path.rstrip("/")
+    base_url = f"{parsed.scheme}://{host_for_url}:{port}{path}"
+    entry = base_url + "/"
+    scope = [item.strip() for item in (request.scope or []) if item.strip()]
+    if not scope:
+        scope = [f"{host_for_url}:{port}", entry]
+    elif not is_url_in_scope(entry, scope):
+        raise ValueError("target_url is not covered by scope")
+    scope = list(dict.fromkeys(scope))
+    description = (
+        instructions.strip()
+        or "只读问答会话：目标仅作为上下文保存，不发起任何探测。"
+    )
+    return TaskManifest(
+        id=f"Q-{uuid.uuid4().hex[:8]}",
+        title=description[:80],
+        category="qa-readonly",
+        difficulty="easy",
+        description=description,
+        entry=entry,
+        materials=[],
+        # Minimal placeholder whitelist; qa never constructs a ToolRegistry.
+        allowed_tools=["read_file"],
+        verifier=VerifierSpec(type="behavior", file="qa-readonly.json"),
+        source="user-target",
+        max_steps=1,
+        target=TargetSpec(
+            host=host,
+            web_port=port,
+            scheme=parsed.scheme,
+            base_url=base_url,
+            scope=scope,
+            reset=None,
+        ),
+        scope=scope,
+        objective=description,
+        credentials=[],
+        reset=None,
+        estimated_steps=1,
+    )
+
+
 def create_app(
     manager: SessionManager | None = None,
     tool_service: GitHubToolService | None = None,
@@ -1145,13 +1207,6 @@ def create_app(
     )
     app.state.manager = mgr
     app.state.tool_service = tool_svc
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -1231,6 +1286,58 @@ def create_app(
                     instructions = project.get("instructions") or None
                 if not scope:
                     scope = project.get("scope") or None
+            permission_mode = payload.permission_mode
+            if permission_mode == "qa":
+                if payload.allowed_tools:
+                    raise ValueError("allowed_tools must be empty for qa sessions")
+                if payload.recon or payload.recon_enabled or payload.team_enabled:
+                    raise ValueError(
+                        "recon and team_enabled are not available for qa sessions"
+                    )
+                merged = payload.model_copy(
+                    update={
+                        "target_url": target_url,
+                        "instructions": instructions,
+                        "scope": scope,
+                    }
+                )
+                qa_manifest = _qa_task_from_request(merged, instructions or "")
+                qa_task_id = qa_manifest.id if qa_manifest is not None else payload.task_id
+                qa_scope = (
+                    list(qa_manifest.scope)
+                    if qa_manifest is not None
+                    else [item for item in (scope or []) if str(item).strip()]
+                )
+                request_meta = {
+                    "task_id": qa_task_id,
+                    "mode": payload.mode,
+                    "target_url": target_url,
+                    "instructions": instructions,
+                    "scope": qa_scope,
+                    "allowed_tools": [],
+                    "max_steps": payload.max_steps,
+                    "project_id": project["id"] if project else payload.project_id,
+                    "recon": False,
+                    "team_enabled": False,
+                    "reasoning_effort": payload.reasoning_effort or "auto",
+                    "permission_mode": "qa",
+                }
+                state = mgr.create(
+                    task_id=qa_task_id,
+                    custom_task=qa_manifest,
+                    mode=payload.mode,
+                    max_steps=payload.max_steps,
+                    project=project,
+                    request_meta=request_meta,
+                    roe=(project.get("roe") if project else None),
+                    recon_enabled=False,
+                    instructions=instructions or None,
+                    title=payload.title,
+                    team_enabled=False,
+                    reasoning_effort=payload.reasoning_effort or "auto",
+                    permission_mode="qa",
+                )
+                return mgr.snapshot(state, include_events=False)
             if target_url:
                 merged = payload.model_copy(
                     update={
@@ -1266,6 +1373,7 @@ def create_app(
                     "recon": recon_enabled,
                     "team_enabled": bool(payload.team_enabled),
                     "reasoning_effort": payload.reasoning_effort or "auto",
+                    "permission_mode": permission_mode,
                 }
                 state = mgr.create(
                     custom_task=custom_task,
@@ -1279,6 +1387,7 @@ def create_app(
                     title=payload.title,
                     team_enabled=bool(payload.team_enabled),
                     reasoning_effort=payload.reasoning_effort or "auto",
+                    permission_mode=permission_mode,
                 )
             else:
                 request_meta = {
@@ -1289,6 +1398,7 @@ def create_app(
                     "scope": scope,
                     "team_enabled": bool(payload.team_enabled),
                     "reasoning_effort": payload.reasoning_effort or "auto",
+                    "permission_mode": permission_mode,
                 }
                 state = mgr.create(
                     task_id=payload.task_id,
@@ -1300,6 +1410,7 @@ def create_app(
                     title=payload.title,
                     team_enabled=bool(payload.team_enabled),
                     reasoning_effort=payload.reasoning_effort or "auto",
+                    permission_mode=permission_mode,
                 )
         except ManifestError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1340,6 +1451,8 @@ def create_app(
             state = mgr.fork(session_id, request.content, request.title)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
+        except ManifestError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return mgr.snapshot(state, include_events=False)
@@ -1358,6 +1471,10 @@ def create_app(
             state = mgr.retry(session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
+        except ManifestError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return mgr.snapshot(state, include_events=False)
 
     @app.post("/api/sessions/{session_id}/message")
@@ -1514,13 +1631,31 @@ def create_app(
 
     @app.get("/api/tools")
     def tools() -> dict[str, Any]:
+        builtin = _tools(mgr)
+        plugins = [
+            {**manifest.model_dump(mode="json"), "kind": "plugin"}
+            for manifest in tool_svc.list_tools()
+        ]
+        disabled = set(mgr.settings_store.disabled_builtin_tools())
+        enabled_builtins = [
+            name for name in TOOL_NAMES if name not in disabled
+        ]
+        enabled_plugins = [
+            manifest.name
+            for manifest in tool_svc.enabled_tools()
+            if manifest.name
+        ]
+        agent_tools = list(dict.fromkeys([*enabled_builtins, *enabled_plugins]))
         return {
-            "tools": _tools(mgr),
-            "external_tools": [
-                manifest.model_dump(mode="json")
-                for manifest in tool_svc.list_tools()
-            ],
+            "tools": builtin,
+            "external_tools": plugins,
             "planner_tools": tool_svc.planner_capabilities(),
+            "groups": {"builtin": builtin, "plugins": plugins},
+            "unsupported": [
+                {"id": "mcp", "label": "MCP 服务器", "reason": "0.6.1 尚未接入"},
+                {"id": "skill", "label": "技能", "reason": "0.6.1 尚未接入"},
+            ],
+            "agent_tools": agent_tools,
         }
 
     @app.post("/api/tools/from-github", status_code=202)
@@ -1769,6 +1904,7 @@ def create_app(
         _project_or_404(project_id)
         if not mgr.projects.delete(project_id):
             raise HTTPException(status_code=404, detail="project not found")
+        mgr.detach_project(project_id)
         return {"deleted": True}
 
     @app.get("/api/projects/{project_id}/sessions")

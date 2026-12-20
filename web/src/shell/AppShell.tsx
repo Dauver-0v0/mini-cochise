@@ -8,6 +8,7 @@ import {
   useNavigate,
 } from "react-router-dom";
 import type { SessionRecord } from "../api";
+import { isQaSession, sessionStateLabel } from "../labels";
 import { useApp } from "../state";
 import { NewSessionModal } from "../components/NewSessionModal";
 import { SessionActionsMenu } from "../components/SessionActionsMenu";
@@ -15,7 +16,6 @@ import {
   Feedback,
   Icon,
   formatTime,
-  sessionStatusLabel,
   sessionTitle,
   shortId,
   sortSessions,
@@ -38,6 +38,14 @@ export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia("(max-width: 1080px)").matches,
+  );
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const wasMobileOpenRef = useRef(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -80,6 +88,34 @@ export function AppShell() {
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
   }, [mobileOpen]);
+
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 1080px)");
+    const handleChange = () => setIsMobile(query.matches);
+    handleChange();
+    query.addEventListener("change", handleChange);
+    return () => query.removeEventListener("change", handleChange);
+  }, []);
+
+  /* Mobile drawer focus management: focus first item on open, return on close. */
+  useEffect(() => {
+    if (!isMobile) {
+      wasMobileOpenRef.current = mobileOpen;
+      return;
+    }
+    if (mobileOpen) {
+      wasMobileOpenRef.current = true;
+      const first = sidebarRef.current?.querySelector<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      first?.focus();
+    } else if (wasMobileOpenRef.current) {
+      wasMobileOpenRef.current = false;
+      if (sidebarRef.current?.contains(document.activeElement)) {
+        menuButtonRef.current?.focus();
+      }
+    }
+  }, [mobileOpen, isMobile]);
 
   const openSession = useCallback(
     (target: SessionRecord) => {
@@ -168,8 +204,13 @@ export function AppShell() {
               {title}
             </span>
             <span className="session-link__meta">
-              {sessionStatusLabel(session.status)} ·{" "}
-              {session.mode === "live" ? "实时" : "模拟"} ·{" "}
+              {sessionStateLabel(session)} ·{" "}
+              {isQaSession(session)
+                ? "只读"
+                : session.mode === "live"
+                  ? "实时"
+                  : "模拟"}{" "}
+              ·{" "}
               {shortId(session.id, 6)} · {formatTime(session.created_at)}
               {session.archived ? " · 已归档" : ""}
             </span>
@@ -196,6 +237,7 @@ export function AppShell() {
 
       <header className="mobile-bar">
         <button
+          ref={menuButtonRef}
           type="button"
           className="icon-btn mobile-bar__menu"
           aria-label={mobileOpen ? "收起导航菜单" : "打开导航菜单"}
@@ -230,9 +272,12 @@ export function AppShell() {
       ) : null}
 
       <aside
+        ref={sidebarRef}
         id="app-sidebar"
         className={`sidebar${mobileOpen ? " is-open" : ""}`}
         aria-label="全局导航"
+        aria-hidden={isMobile && !mobileOpen ? true : undefined}
+        inert={isMobile && !mobileOpen}
       >
         <div className="sidebar__brand">
           <Link className="brand" to="/" aria-label="Mini Cochise 主页">
@@ -243,7 +288,7 @@ export function AppShell() {
             </span>
             <span className="brand__text">
               <strong>MINI COCHISE</strong>
-              <small>Agent Console · 0.6.0</small>
+              <small>Agent Console · 0.6.1</small>
             </span>
           </Link>
         </div>
@@ -404,7 +449,7 @@ export function AppShell() {
           <p className="nav-section__label">系统</p>
           <NavLink to="/tools" className={navClass}>
             <Icon name="tools" />
-            <span>工具管理</span>
+            <span>工具与扩展</span>
           </NavLink>
           <NavLink to="/settings" className={navClass}>
             <Icon name="settings" />

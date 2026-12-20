@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .models import Event, EventName
+from .storage import redact_text
 
 
 class EventLogger:
@@ -50,6 +51,10 @@ class EventLogger:
         before_tokens: int | None = None,
         after_tokens: int | None = None,
     ) -> Event:
+        if isinstance(args_summary, str):
+            args_summary = redact_text(args_summary)
+        if isinstance(result_summary, str):
+            result_summary = redact_text(result_summary)
         with self._lock:
             self._counter += 1
             entry = Event(

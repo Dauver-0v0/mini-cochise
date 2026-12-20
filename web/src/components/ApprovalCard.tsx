@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ApprovalItem } from "../api";
+import { toolDisplayName } from "../labels";
 import { Icon, errorMessage, formatTime } from "./ui";
 
 export function ApprovalCard({
@@ -37,7 +38,8 @@ export function ApprovalCard({
       >
         <div className="approval-card__head">
           <Icon name="shield" size={18} />
-          <strong>工具审批</strong>
+          <strong>工具审批：{toolDisplayName(approval.tool)}</strong>
+          <span className="pill pill--perm-sandbox">沙箱模式</span>
           <span
             className={`pill ${allowed ? "pill--ok" : "pill--bad"}`}
           >
@@ -63,7 +65,8 @@ export function ApprovalCard({
     >
       <div className="approval-card__head">
         <Icon name="shield" size={20} />
-        <strong>需要审批：工具执行</strong>
+        <strong>需要审批：{toolDisplayName(approval.tool)}</strong>
+        <span className="pill pill--perm-sandbox">沙箱模式 · 需人工确认</span>
         <time className="approval-card__time">{formatTime(approval.ts)}</time>
       </div>
       <div className="approval-card__body">

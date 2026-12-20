@@ -46,7 +46,7 @@ def _repair_prompt(error: str) -> str:
         f"Validation error: {error}\n"
         "Return ONLY one JSON object with exactly these fields: "
         "goal (string), hypothesis (string), allowed_tools (non-empty list of "
-        "strings from the task's allowed_tools or enabled external_tools), "
+        "strings from the task's allowed_tools), "
         "max_executor_steps (integer 1-100), "
         "success_criteria (string). Do not include markdown fences or extra text."
     )
@@ -161,7 +161,12 @@ class Planner:
         task: TaskManifest,
         external_names: set[str] | None = None,
     ) -> None:
-        allowed = set(task.allowed_tools) | set(external_names or set())
+        # The task manifest is the hard upper bound. External tools may only be
+        # used when the session manifest already granted them, so enabled
+        # plugins can never expand a session's tool whitelist.
+        allowed = set(task.allowed_tools)
+        if external_names:
+            allowed |= set(external_names) & set(task.allowed_tools)
         if task.category == CUSTOM_TASK_CATEGORY:
             allowed.add("finish_task")
         unknown = [tool for tool in spec.allowed_tools if tool not in allowed]

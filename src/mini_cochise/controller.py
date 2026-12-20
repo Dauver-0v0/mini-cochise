@@ -20,7 +20,7 @@ from .executor import Executor
 from .kb import KnowledgeBase
 from .llm_client import LLMClient, LLMConfigurationError
 from .logger import EventLogger
-from .models import Event, StrictModel, TaskManifest
+from .models import Event, StrictModel, TaskManifest, ToolResult
 from .planner import Planner, PlannerBudget, PlannerResult
 from .run_config import RunConfig
 from . import storage_paths
@@ -110,6 +110,7 @@ class Controller:
         chat_history: list[dict[str, Any]] | None = None,
         recon_enabled: bool = False,
         team_enabled: bool = False,
+        permission_mode: str = "sandbox",
     ) -> None:
         self.task = task
         self.config = config
@@ -146,6 +147,7 @@ class Controller:
         self.chat_history = list(chat_history or [])
         self.recon_enabled = recon_enabled
         self.team_enabled = bool(team_enabled)
+        self.permission_mode = str(permission_mode or "sandbox")
         self.team_briefing: dict[str, Any] | None = None
         self._verified_candidates: set[str] = set()
         self._call_counts: dict[str, int] = {}
@@ -222,10 +224,71 @@ class Controller:
                 confidence=1.0,
             )
 
+    def _tool_available(self, tool: str) -> bool:
+        if tool not in self.task.allowed_tools:
+            return False
+        available = getattr(self.tools, "available_tools", None)
+        if available is None:
+            return True
+        try:
+            return tool in available
+        except TypeError:
+            return False
+
+    def _approve(self, tool: str, args: dict[str, Any], args_summary: str) -> tuple[bool, str]:
+        callback = self.confirmation_callback
+        if callback is None:
+            return (True, "")
+        try:
+            decision = callback(tool, dict(args), args_summary)
+        except Exception as exc:  # noqa: BLE001 - approval failures deny the call
+            return (False, f"approval callback failed: {exc}")
+        if isinstance(decision, tuple):
+            allowed = bool(decision[0]) if decision else False
+            reason = str(decision[1]) if len(decision) > 1 else ""
+            return (allowed, reason)
+        return (bool(decision), "")
+
+    def _planner_task(self) -> TaskManifest:
+        """Task view whose allowed_tools is the effective available set."""
+
+        available = getattr(self.tools, "available_tools", None)
+        if available is None:
+            return self.task
+        try:
+            available_set = {str(name) for name in available}
+        except TypeError:
+            return self.task
+        effective = [
+            tool for tool in self.task.allowed_tools if tool in available_set
+        ]
+        if effective == list(self.task.allowed_tools):
+            return self.task
+        return self.task.model_copy(update={"allowed_tools": effective})
+
+    def _allowed_external_capabilities(self) -> list[dict[str, Any]]:
+        if not hasattr(self.tools, "external_capabilities"):
+            return []
+        try:
+            capabilities = self.tools.external_capabilities()
+        except Exception:
+            return []
+        allowed = set(self.task.allowed_tools)
+        filtered: list[dict[str, Any]] = []
+        for item in capabilities or []:
+            if not isinstance(item, dict):
+                continue
+            names = {str(item.get("name") or ""), str(item.get("id") or "")}
+            if names & allowed:
+                filtered.append(item)
+        return filtered
+
     def _run_recon(self) -> None:
         """Deterministic scoped HTTP probe before the first Planner round."""
 
         if not self.recon_enabled or self.task.target is None:
+            return
+        if not self._tool_available("http_request"):
             return
         url = self.task.entry or (self.task.target.base_url.rstrip("/") + "/")
         method = "HEAD"
@@ -236,9 +299,31 @@ class Controller:
             args_summary=json.dumps({"method": method, "url": url}, ensure_ascii=False),
             result_summary="deterministic recon before first planner round",
         )
+
+        def request(verb: str) -> tuple[Any, str | None]:
+            args = {"method": verb, "url": url}
+            args_summary = json.dumps(args, ensure_ascii=False)
+            approved, reason = self._approve("http_request", args, args_summary)
+            if not approved:
+                return (
+                    ToolResult(
+                        tool="http_request",
+                        ok=False,
+                        error=(
+                            f"approval denied: {reason}"
+                            if reason
+                            else "approval denied by operator"
+                        ),
+                    ),
+                    reason,
+                )
+            if hasattr(self.tools, "call"):
+                return self.tools.call("http_request", args), None
+            return self.tools.http_request(verb, url), None
+
         result = None
         try:
-            result = self.tools.http_request("HEAD", url)
+            result, _ = request("HEAD")
             status = (
                 result.output.get("status_code")
                 if result is not None
@@ -246,14 +331,45 @@ class Controller:
                 and isinstance(result.output, dict)
                 else None
             )
+            if result is not None and result.error and str(result.error).startswith(
+                "approval denied"
+            ):
+                payload = {
+                    "ok": False,
+                    "method": method,
+                    "url": url,
+                    "error": redact_text(str(result.error))[:300],
+                }
+                result_event = self.logger.emit(
+                    "recon_result",
+                    agent="system",
+                    tool="http_request",
+                    args_summary=json.dumps(
+                        {"method": method, "url": url}, ensure_ascii=False
+                    ),
+                    result_summary=json.dumps(payload, ensure_ascii=False)[:1000],
+                )
+                self.kb.add_fact(
+                    type="recon_error",
+                    value=payload,
+                    evidence_event=result_event.id or "unknown",
+                    confidence=0.3,
+                )
+                self._persist()
+                return
             if result is None or not result.ok or status in (405, 501):
                 method = "GET"
-                alt = self.tools.http_request("GET", url)
-                if alt is not None and (alt.ok or result is None or not result.ok):
+                alt, _ = request("GET")
+                alt_denied = (
+                    alt is not None
+                    and alt.error is not None
+                    and str(alt.error).startswith("approval denied")
+                )
+                if alt is not None and (
+                    alt_denied or alt.ok or result is None or not result.ok
+                ):
                     result = alt
         except Exception as exc:  # noqa: BLE001 - recon failure must not abort the run
-            from .models import ToolResult
-
             result = ToolResult(
                 tool="http_request",
                 ok=False,
@@ -455,6 +571,8 @@ class Controller:
 
     def run(self) -> RunReport:
         started = time.monotonic()
+        if self.permission_mode == "qa":
+            raise ControllerError("qa sessions are read-only and never execute")
         self.logger.emit(
             "run_start",
             agent="controller",
@@ -520,8 +638,8 @@ class Controller:
                 if "external_tools" in inspect.signature(
                     self.planner.plan
                 ).parameters:
-                    plan_kwargs["external_tools"] = self.tools.external_capabilities()
-                planner_result = self.planner.plan(self.task, **plan_kwargs)
+                    plan_kwargs["external_tools"] = self._allowed_external_capabilities()
+                planner_result = self.planner.plan(self._planner_task(), **plan_kwargs)
             except LLMConfigurationError as exc:
                 self.logger.emit(
                     "planner",
@@ -683,6 +801,7 @@ def run_task(
     chat_history: list[dict[str, Any]] | None = None,
     recon_enabled: bool = False,
     team_enabled: bool = False,
+    permission_mode: str = "sandbox",
 ) -> RunReport:
     run_id = run_id or make_run_id()
     log_path = (
@@ -718,5 +837,6 @@ def run_task(
         chat_history=chat_history,
         recon_enabled=recon_enabled,
         team_enabled=team_enabled,
+        permission_mode=permission_mode,
     )
     return controller.run()

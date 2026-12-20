@@ -519,6 +519,15 @@ export function StatusPill({ status }: { status: string }) {
   );
 }
 
+/** Muted English secondary label next to a Chinese primary term. */
+export function TermEn({ children }: { children: ReactNode }) {
+  return (
+    <span className="term-en" lang="en">
+      {children}
+    </span>
+  );
+}
+
 export function Field({
   label,
   htmlFor,

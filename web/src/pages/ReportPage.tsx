@@ -12,6 +12,7 @@ import {
   type SessionRecord,
 } from "../api";
 import { useApp } from "../state";
+import { isQaSession } from "../labels";
 import { Markdown } from "../components/Markdown";
 import {
   ErrorBlock,
@@ -270,10 +271,16 @@ export function ReportPage() {
           <p className="eyebrow">报告与人工复核</p>
           <h1>{report?.title || session?.task_title || "会话报告"}</h1>
           <div className="report-head__meta">
-            {session ? <StatusPill status={session.status} /> : null}
+            {session ? (
+              isQaSession(session) ? (
+                <span className="pill pill--ok">问答会话</span>
+              ) : (
+                <StatusPill status={session.status} />
+              )
+            ) : null}
             {session ? (
               <span className="pill">
-                {session.mode === "live" ? "实时 Live" : "模拟 Mock"}
+                {session.mode === "live" ? "实时检测" : "模拟演示"}
               </span>
             ) : null}
             {report?.generated_at ? (

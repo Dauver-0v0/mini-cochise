@@ -1,11 +1,13 @@
-# Mini Cochise 0.6.0
+# Mini Cochise 0.6.1
 
 可在本机真实执行的红队 Agent 工作台：项目/历史项目工作区、资产气泡图、
 聊天式 Agent 对话、多厂商模型设置、确定性 recon、工具审批/RoE、报告与人工复核、
 跨会话项目记忆；0.6.0 新增会话管理（置顶/重命名/分叉/复制/归档）、推理等级、
-三专家智能体团队协作、数据目录设置与工具启停/删除。
+三专家智能体团队协作、数据目录设置与工具启停/删除；0.6.1 完成审计修复：
+会话级权限模式（仅问答 / 沙箱 / 完全权限）、工具白名单硬校验、recon 审批门、
+角色中文化与工具四分类、数据目录校验与待重启展示、审批默认修复等。
 
-## 0.6.0 快速开始
+## 0.6.1 快速开始
 
 ```powershell
 Set-Location "F:\homework\大语言模型\mini-cochise"
@@ -26,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
    顶部 **报告** 查看/下载报告并做人工复核。
 
 调研与设计：[docs/research-0.5.0-benchmark.md](docs/research-0.5.0-benchmark.md)；
-前后端契约：[docs/0.6.0-api-contract.md](docs/0.6.0-api-contract.md)；
+前后端契约：[docs/0.6.1-api-contract.md](docs/0.6.1-api-contract.md)；
 发布说明：[docs/release/README.md](docs/release/README.md)。
 
 数据默认落在 `logs/`（`logs/workspace/` 与 `logs/sessions/`，不进入 Git 或发布包）。

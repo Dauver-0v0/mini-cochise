@@ -176,6 +176,9 @@ def test_storage_api_get_put_restore_and_env_override(tmp_path, monkeypatch):
             "resolved_path",
             "default_path",
             "source",
+            "pending_data_dir",
+            "pending_resolved_path",
+            "pending_source",
             "config_path",
             "executable",
             "restart_required",
@@ -184,6 +187,9 @@ def test_storage_api_get_put_restore_and_env_override(tmp_path, monkeypatch):
         assert payload["resolved_path"] == str(tmp_path / "logs")
         assert payload["default_path"] == str(tmp_path / "logs")
         assert payload["source"] == "default"
+        assert payload["pending_data_dir"] == "logs"
+        assert payload["pending_resolved_path"] == str(tmp_path / "logs")
+        assert payload["pending_source"] == "default"
         assert payload["config_path"] == "configs/storage.json"
         assert payload["executable"] == sys.executable
         assert payload["restart_required"] is False
@@ -212,6 +218,9 @@ def test_storage_api_get_put_restore_and_env_override(tmp_path, monkeypatch):
         assert after_save["data_dir"] == "logs"
         assert after_save["source"] == "default"
         assert after_save["restart_required"] is True
+        assert after_save["pending_data_dir"] == "alt-data"
+        assert after_save["pending_resolved_path"] == str(tmp_path / "alt-data")
+        assert after_save["pending_source"] == "config"
 
         # Empty string restores default and removes the config file.
         restored = client.put("/api/storage", json={"data_dir": ""})
@@ -425,7 +434,8 @@ def test_builtin_tools_toggle_settings_and_custom_session_tool_filter(
     )
     assert "run_shell" not in registry.available_tools
     assert "read_file" in registry.available_tools
-    assert "http_request" in registry.available_tools
+    # Effective whitelist: http_request is not in the task's allowed_tools.
+    assert "http_request" not in registry.available_tools
     refused = registry.call("run_shell", {"command": "id"})
     assert refused.ok is False
     assert "disabled" in str(refused.error).lower()

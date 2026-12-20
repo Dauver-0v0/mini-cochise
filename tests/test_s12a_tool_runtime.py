@@ -120,6 +120,7 @@ def test_external_tool_is_visible_and_executes_with_scope(tmp_path):
     service = GitHubToolService(tmp_path / "tools_cache")
     service._remember(_ready_manifest())
     task = load_task("P01")
+    task = task.model_copy(update={"allowed_tools": [*task.allowed_tools, "ffuf"]})
     runner = FakeRunner()
     registry = ToolRegistry.for_task(
         task,
@@ -196,8 +197,10 @@ def test_http_api_tool_invocation_uses_ephemeral_service(tmp_path):
         return CommandResult(exit_code=1, stderr="unexpected")
 
     runner = FakeRunner(handler)
+    task = load_task("P07")
+    task = task.model_copy(update={"allowed_tools": [*task.allowed_tools, "demo-api"]})
     registry = ToolRegistry.for_task(
-        load_task("P07"),
+        task,
         runner=runner,
         workspace_dir=tmp_path / "workspace",
         external_service=service,
@@ -224,6 +227,9 @@ def test_external_tool_names_pass_planner_validation():
         max_executor_steps=2,
         success_criteria="a path is observed",
     )
+    with pytest.raises(ValueError, match="outside the task manifest"):
+        Planner._validate_spec_tools(spec, task, {"ffuf"})
+    task = task.model_copy(update={"allowed_tools": [*task.allowed_tools, "ffuf"]})
     Planner._validate_spec_tools(spec, task, {"ffuf"})
     messages = Planner(
         client=type("C", (), {"mock": True, "mock_handler": None})()
@@ -239,6 +245,7 @@ def test_live_controller_plans_and_calls_enabled_external_tool(tmp_path):
     service = GitHubToolService(tmp_path / "tools_cache")
     service._remember(_ready_manifest())
     task = load_task("P01")
+    task = task.model_copy(update={"allowed_tools": [*task.allowed_tools, "ffuf"]})
     runner = FakeRunner()
     tools = ToolRegistry.for_task(
         task,

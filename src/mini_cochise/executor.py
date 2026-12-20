@@ -226,6 +226,14 @@ class Executor:
             else []
         )
         if external_tools:
+            allowed = set(self.task.allowed_tools)
+            external_tools = [
+                item
+                for item in external_tools
+                if isinstance(item, dict)
+                and ({str(item.get("name") or ""), str(item.get("id") or "")} & allowed)
+            ]
+        if external_tools:
             context["external_tools"] = external_tools
         return [
             {"role": "system", "content": self.system_prompt},
@@ -244,6 +252,10 @@ class Executor:
             raise ValueError(f"tool not allowed by TaskSpec: {call.tool}")
         if call.tool == FINISH_TOOL and self.task.category == CUSTOM_TASK_CATEGORY:
             return
+        if call.tool not in self.task.allowed_tools:
+            raise ValueError(
+                f"tool is not allowed by the task manifest: {call.tool}"
+            )
         if call.tool not in self.tools.available_tools:
             raise ValueError(f"tool is not ready/enabled: {call.tool}")
 

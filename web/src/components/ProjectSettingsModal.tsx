@@ -316,15 +316,15 @@ export function ProjectSettingsModal({
               }
             />
             <span>
-              <strong>执行工具前需要人工审批</strong>
+              <strong>执行工具前需要人工审批（沙箱模式）</strong>
               <small>
-                开启后，项目内会话在调用下方确认列表中的工具前会发出审批卡片，等待 Allow / Deny。
+                开启后，项目内的沙箱会话在调用下方确认列表中的工具前会发出审批卡片，等待允许 / 拒绝；完全权限会话跳过人工审批。
               </small>
             </span>
           </label>
           <div className="field">
             <label className="field__label" htmlFor="ps-confirm-tools">
-              需要审批的工具（每行一个）
+              需要审批的工具（每行一个，仅沙箱模式生效）
             </label>
             <textarea
               id="ps-confirm-tools"
@@ -334,20 +334,25 @@ export function ProjectSettingsModal({
               placeholder={"run_shell"}
             />
             <p className="field__hint">
-              常用值：run_shell、http_request 或外部工具名。会话停止时会自动解除阻塞。
+              常用值：run_shell（执行命令）、read_file（读取文件）、http_request（发送 HTTP
+              请求）、submit_proof（提交验证结果）或外部插件名。会话停止时会自动解除阻塞。
             </p>
           </div>
           <div className="field">
             <label className="field__label" htmlFor="ps-roe-notes">
-              RoE 备注
+              RoE 备注（写入报告，不自动约束工具）
             </label>
             <textarea
               id="ps-roe-notes"
               rows={3}
               value={form.roeNotes}
               onChange={(event) => update("roeNotes", event.target.value)}
-              placeholder="例如：仅允许在工作时间测试；跳过破坏性利用；发现凭据只记录来源。"
+              placeholder="例如：本次测试背景、客户沟通备注或报告说明。此备注只写入检测报告，不会自动拦截或约束工具调用。"
             />
+            <p className="field__hint">
+              备注只随报告保存，不参与工具审批或范围拦截；需要强制限制请使用上方审批工具列表与项目检测范围
+              scope。
+            </p>
           </div>
           {saved ? <Feedback kind="ok">{saved}</Feedback> : null}
           {error ? <Feedback kind="error">{error}</Feedback> : null}

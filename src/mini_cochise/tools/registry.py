@@ -27,7 +27,7 @@ from ..models import TaskManifest, ToolResult
 from ..tool_onboarding import GitHubToolService, ToolManifest
 from ..tasks import TASKS_DIR, ManifestError
 from ..verifier import verify
-from .scope import is_url_in_scope
+from .scope import is_url_in_scope, shell_scope_violation
 
 TOOL_NAMES = ("run_shell", "read_file", "http_request", "submit_proof")
 MAX_SHELL_OUTPUT_CHARS = 4000
@@ -105,6 +105,7 @@ class ToolRegistry:
         container_workspace: str | None = None,
         external_service: GitHubToolService | None = None,
         disabled_builtin_tools: Sequence[str] | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> None:
         self.runner = runner or SubprocessRunner()
         self.attacker_container = attacker_container
@@ -118,6 +119,14 @@ class ToolRegistry:
         self.disabled_builtin_tools: set[str] = {
             str(name) for name in (disabled_builtin_tools or ()) if str(name) in TOOL_NAMES
         }
+        if allowed_tools is not None:
+            self.allowed_tools: set[str] | None = {
+                str(name) for name in allowed_tools if str(name)
+            }
+        elif task is not None:
+            self.allowed_tools = {str(name) for name in task.allowed_tools}
+        else:
+            self.allowed_tools = None
         if container_workspace is not None:
             if not container_workspace.startswith("/") or ".." in container_workspace.split("/"):
                 raise ValueError("container_workspace must be an absolute path without '..'")
@@ -135,6 +144,7 @@ class ToolRegistry:
         task: TaskManifest | None = None,
         tasks_dir: Path | str | None = None,
         disabled_builtin_tools: Sequence[str] | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> "ToolRegistry":
         return cls(
             runner=env.runner,
@@ -145,6 +155,7 @@ class ToolRegistry:
             tasks_dir=tasks_dir,
             logger=env.log,
             disabled_builtin_tools=disabled_builtin_tools,
+            allowed_tools=allowed_tools,
         )
 
     @classmethod
@@ -159,6 +170,7 @@ class ToolRegistry:
         container_workspace: str | None = None,
         external_service: GitHubToolService | None = None,
         disabled_builtin_tools: Sequence[str] | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> "ToolRegistry":
         scope: list[str] = list(task.scope)
         if task.target is not None:
@@ -175,22 +187,53 @@ class ToolRegistry:
             container_workspace=container_workspace,
             external_service=external_service,
             disabled_builtin_tools=disabled_builtin_tools,
+            allowed_tools=allowed_tools,
         )
 
     @property
     def available_tools(self) -> list[str]:
-        names = [name for name in TOOL_NAMES if name not in self.disabled_builtin_tools]
+        names = [
+            name
+            for name in TOOL_NAMES
+            if name not in self.disabled_builtin_tools
+            and (self.allowed_tools is None or name in self.allowed_tools)
+        ]
         if self.external_service is not None:
             for manifest in self.external_service.enabled_tools():
+                if not self._external_allowed(manifest):
+                    continue
                 for name in (manifest.name, manifest.id):
                     if name and name not in names:
                         names.append(name)
         return names
 
+    def _external_allowed(self, manifest: ToolManifest) -> bool:
+        if self.allowed_tools is None:
+            return True
+        return manifest.name in self.allowed_tools or manifest.id in self.allowed_tools
+
     def external_capabilities(self) -> list[dict[str, Any]]:
         if self.external_service is None:
             return []
-        return self.external_service.planner_capabilities()
+        capabilities = self.external_service.planner_capabilities()
+        if self.allowed_tools is None:
+            return capabilities
+        by_id = {
+            manifest.id: manifest
+            for manifest in self.external_service.enabled_tools()
+        }
+        filtered: list[dict[str, Any]] = []
+        for item in capabilities:
+            if not isinstance(item, dict):
+                continue
+            manifest = by_id.get(str(item.get("id") or ""))
+            if manifest is not None and self._external_allowed(manifest):
+                filtered.append(item)
+                continue
+            names = {str(item.get("name") or ""), str(item.get("id") or "")}
+            if names & self.allowed_tools:
+                filtered.append(item)
+        return filtered
 
     def _log(
         self,
@@ -216,6 +259,16 @@ class ToolRegistry:
             return _fail("run_shell", "command must be a non-empty string")
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             return _fail("run_shell", "timeout_s must be a positive number")
+        scope_problem = shell_scope_violation(command, self.scope)
+        if scope_problem is not None:
+            self._log(
+                "run_shell",
+                False,
+                time.monotonic() - started,
+                network="attacker-container",
+                detail={"scope_checked": True, "scope_blocked": True},
+            )
+            return _fail("run_shell", f"scope guard rejected command: {scope_problem}")
         effective = min(float(timeout_s), MAX_SHELL_TIMEOUT_S)
         shell_command = command
         if self.container_workspace and self.container_workspace != "/workspace":
@@ -492,6 +545,8 @@ class ToolRegistry:
                     tool,
                     f"external tool is not ready/enabled or does not exist: {tool}",
                 )
+            if not self._external_allowed(manifest):
+                return _fail(tool, f"tool is not allowed for this task: {tool}")
             if args is None:
                 args = {}
             if not isinstance(args, dict):
@@ -499,6 +554,8 @@ class ToolRegistry:
             return self._call_external(manifest, args)
         if tool in self.disabled_builtin_tools:
             return _fail(tool, f"tool is disabled: {tool}")
+        if self.allowed_tools is not None and tool not in self.allowed_tools:
+            return _fail(tool, f"tool is not allowed for this task: {tool}")
         if args is None:
             args = {}
         if not isinstance(args, dict):
@@ -535,6 +592,11 @@ class ToolRegistry:
             for url in re.findall(r"https?://[^\s\"'<>]+", value):
                 if not is_url_in_scope(url, self.scope):
                     return f"external tool URL is not within the allowed scope: {url}"
+        joined = " ".join(str(item) for item in argv)
+        if joined.strip():
+            violation = shell_scope_violation(joined, self.scope)
+            if violation is not None:
+                return f"external tool arguments blocked by scope guard: {violation}"
         return None
 
     def _call_external(self, manifest: ToolManifest, args: dict[str, Any]) -> ToolResult:

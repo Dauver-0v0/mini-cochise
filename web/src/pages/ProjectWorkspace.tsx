@@ -18,6 +18,11 @@ import {
   type SseState,
 } from "../api";
 import { useApp } from "../state";
+import {
+  PERMISSION_MODE_META,
+  sessionPermissionMode,
+  sessionStateLabel,
+} from "../labels";
 import { AssetBubbleGraph } from "../components/AssetBubbleGraph";
 import { ChatPanel, type ChatPanelHandle } from "../components/ChatPanel";
 import { NewSessionModal } from "../components/NewSessionModal";
@@ -100,6 +105,7 @@ export function ProjectWorkspace() {
   }>({ sessionId: null, projectId: null, project: null });
   const graphReqRef = useRef(0);
   const reloadTimerRef = useRef<number | null>(null);
+  const runEndTimerRef = useRef<number | null>(null);
 
   sessionRef.current = session;
   sessionsRef.current = sessions;
@@ -215,6 +221,10 @@ export function ProjectWorkspace() {
         window.clearTimeout(reloadTimerRef.current);
         reloadTimerRef.current = null;
       }
+      if (runEndTimerRef.current !== null) {
+        window.clearTimeout(runEndTimerRef.current);
+        runEndTimerRef.current = null;
+      }
     },
     [],
   );
@@ -222,6 +232,14 @@ export function ProjectWorkspace() {
   /* ---------------- initial load for the current route ---------------- */
   useEffect(() => {
     let cancelled = false;
+    if (reloadTimerRef.current !== null) {
+      window.clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = null;
+    }
+    if (runEndTimerRef.current !== null) {
+      window.clearTimeout(runEndTimerRef.current);
+      runEndTimerRef.current = null;
+    }
     setLoading(true);
     setRedirecting(false);
     setError("");
@@ -360,6 +378,15 @@ export function ProjectWorkspace() {
           reloadTimerRef.current = null;
         }
         void reloadData();
+        // 0.6.1: reload once more shortly after run_end so the final assistant
+        // message written right after the event is not missed.
+        if (runEndTimerRef.current !== null) {
+          window.clearTimeout(runEndTimerRef.current);
+        }
+        runEndTimerRef.current = window.setTimeout(() => {
+          runEndTimerRef.current = null;
+          if (liveRef.current.sessionId === sessionKey) void reloadData();
+        }, 500);
       } else {
         scheduleReload();
       }
@@ -582,6 +609,9 @@ export function ProjectWorkspace() {
   }, [setWorkspace]);
 
   const isTerminal = session ? TERMINAL_STATUSES.has(session.status) : true;
+  const permissionMode = session ? sessionPermissionMode(session) : null;
+  const permissionMeta = permissionMode ? PERMISSION_MODE_META[permissionMode] : null;
+  const qaSession = permissionMode === "qa";
   const sessionOptions = useMemo(() => {
     const sorted = sortSessions(sessions);
     if (!session) return sorted;
@@ -646,13 +676,25 @@ export function ProjectWorkspace() {
                   : "项目工作区"}
             </h1>
             {session ? (
-              <StatusPill status={session.status} />
+              qaSession ? (
+                <span className="pill pill--ok">问答会话</span>
+              ) : (
+                <StatusPill status={session.status} />
+              )
             ) : (
               <span className="pill">尚无会话</span>
             )}
-            {session ? (
+            {session && !qaSession ? (
               <span className="pill">
-                {session.mode === "live" ? "实时 Live" : "模拟 Mock"}
+                {session.mode === "live" ? "实时检测" : "模拟演示"}
+              </span>
+            ) : null}
+            {session && permissionMeta && permissionMode ? (
+              <span
+                className={`pill pill--perm pill--perm-${permissionMode}`}
+                title={`${permissionMeta.hint} 权限模式在创建后不可原地切换。`}
+              >
+                {permissionMeta.badge}
               </span>
             ) : null}
             {session?.parent_session_id ? (
@@ -672,13 +714,19 @@ export function ProjectWorkspace() {
               <Icon name="target" size={16} />
               {session?.target ||
                 project?.target_url ||
-                "未设置目标 · P01 演示"}
+                (qaSession ? "未设置目标 · 仅问答" : "未设置目标 · P01 演示")}
             </span>
             {session ? (
               <span className="meta-item">
                 <Icon name="activity" size={16} />
-                {session.steps_used} 步 · {session.tool_calls} 次工具 ·{" "}
-                {session.total_tokens} tokens · {session.event_count} 事件
+                {qaSession ? (
+                  "只读问答 · 不调用工具"
+                ) : (
+                  <>
+                    {session.steps_used} 步 · {session.tool_calls} 次工具 ·{" "}
+                    {session.total_tokens} Token · {session.event_count} 事件
+                  </>
+                )}
               </span>
             ) : project ? (
               <span className="meta-item">
@@ -721,7 +769,8 @@ export function ProjectWorkspace() {
               >
                 {sessionOptions.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {sessionTitle(item)} · {shortId(item.id, 6)} · {item.status}
+                    {sessionTitle(item)} · {shortId(item.id, 6)} ·{" "}
+                    {sessionStateLabel(item)}
                     {item.archived ? " · 已归档" : ""}
                   </option>
                 ))}
@@ -747,7 +796,7 @@ export function ProjectWorkspace() {
               新建会话
             </button>
           ) : null}
-          {session ? (
+          {session && !qaSession ? (
             <>
               <button
                 type="button"
