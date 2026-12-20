@@ -1,0 +1,6 @@
+{
+  "required": ["port", "service", "login_path"],
+  "equals": {"port": 8080, "login_path": "/login.php"},
+  "contains": {},
+  "non_empty": ["service"]
+}

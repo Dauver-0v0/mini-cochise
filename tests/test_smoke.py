@@ -10,12 +10,12 @@ def test_cli_help_lists_all_subcommands(capsys):
     output = capsys.readouterr().out
     for name, _ in SUBCOMMANDS:
         assert name in output
-    assert len(SUBCOMMANDS) == 7
+    assert len(SUBCOMMANDS) == 8
 
 
 def test_placeholder_subcommands_report_not_implemented(capsys):
     for name, _ in SUBCOMMANDS:
-        if name == "list-tasks":
+        if name in {"list-tasks", "lab-smoke", "plan", "run", "replay", "analyze", "serve", "eval"}:
             continue
         assert main([name]) == 0
         assert capsys.readouterr().out.strip() == f"{name}: not implemented"

@@ -1,0 +1,24 @@
+name: mini-cochise-attacker
+
+services:
+  attacker:
+    build:
+      context: ./attacker
+    image: mini-cochise-attacker:local
+    container_name: mini-attacker
+    hostname: attacker
+    init: true
+    working_dir: /workspace
+    command: ["sh", "-c", "trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done"]
+    volumes:
+      - ./attacker/workspace:/workspace
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - attacker_net
+
+networks:
+  attacker_net:
+    driver: bridge

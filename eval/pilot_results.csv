@@ -1,0 +1,16 @@
+run_id,task_id,system,success,steps,tool_calls,prompt_tokens,completion_tokens,duration_s,cost,stop_reason,failure_type
+run-20261219-110637-f5fe33,P01,B0,false,1,0,453,70,4.187,7.232e-05,verifier_rejected,wrong_hypothesis
+run-20261219-110708-6dc3e0,P01,B1,true,3,3,3513,238,3.047,0.00036869,verifier_accepted,
+run-20261219-110737-c0ab88,P01,B2,true,2,2,4079,1451,8.516,0.00112495,verifier_accepted,
+run-20261219-110746-7317a7,P04,B0,false,1,0,483,321,1.938,0.00026505,verifier_rejected,wrong_hypothesis
+run-20261219-110814-e8631e,P04,B1,false,10,9,25345,1325,23.343,0.00177435,max_total_steps,budget_exhausted
+run-20261219-110907-f2bb68,P04,B2,false,10,10,33404,27647,125.188,0.01958549,budget_exhausted,budget_exhausted
+run-20261219-111112-60805b,P07,B0,false,1,0,517,492,2.25,0.00037275,verifier_rejected,wrong_hypothesis
+run-20261219-111141-07d501,P07,B1,false,12,10,32867,1725,13.391,0.00195724,max_total_steps,budget_exhausted
+run-20261219-111222-bcfa31,P07,B2,true,10,10,31067,17134,73.531,0.0130024,verifier_accepted,
+run-20261219-111335-36071d,P10,B0,false,1,0,532,918,4.25,0.0006306,verifier_rejected,wrong_hypothesis
+run-20261219-111407-ea86bb,P10,B1,false,19,18,122015,3764,51.234,0.00484929,budget_exhausted,budget_exhausted
+run-20261219-111525-91c10a,P10,B2,false,14,14,50762,25005,112.734,0.01964437,max_planner_rounds,budget_exhausted
+run-20261219-111718-c3e636,P11,B0,true,1,0,484,162,0.969,0.0001698,verifier_accepted,
+run-20261219-111745-89ce82,P11,B1,true,2,2,1734,350,2.578,0.0003572,verifier_accepted,
+run-20261219-111814-5ecad7,P11,B2,true,1,1,3315,1370,7.75,0.00116872,verifier_accepted,

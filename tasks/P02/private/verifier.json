@@ -1,0 +1,6 @@
+{
+  "required": ["authenticated", "username", "app", "login_path"],
+  "equals": {"authenticated": true, "username": "lowpriv", "login_path": "/login.php"},
+  "contains": {"app": "dvwa"},
+  "non_empty": []
+}

@@ -1,0 +1,335 @@
+"""LiteLLM wrapper with usage accounting, secret redaction and offline mock mode (S4)."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import Field, SecretStr
+
+from .models import StrictModel
+
+LLMRole = Literal["planner", "executor", "compressor"]
+
+_ROLE_ENV = {
+    "planner": ("planner_model", "PLANNER_MODEL"),
+    "executor": ("executor_model", "EXECUTOR_MODEL"),
+    "compressor": ("compressor_model", "COMPRESSOR_MODEL"),
+}
+
+
+def _sanitize_no_proxy() -> None:
+    """Drop malformed bracketed IPv6 tokens from NO_PROXY.
+
+    Some host shells expose values like ``deepseek.com,localhost,[::1]``;
+    httpx/OpenAI clients then fail with ``Invalid port: ':1]'`` before the
+    request reaches the model provider.
+    """
+
+    for name in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        parts = [
+            part.strip()
+            for part in raw.split(",")
+            if part.strip() and "[" not in part and "]" not in part
+        ]
+        os.environ[name] = ",".join(parts)
+
+
+class LLMError(RuntimeError):
+    """Base error for LLM configuration and client failures."""
+
+
+class LLMConfigurationError(LLMError):
+    """Raised when a live LLM call lacks a required model or API key."""
+
+
+class LLMClientError(LLMError):
+    """Raised when a provider call fails."""
+
+
+class LLMUsage(StrictModel):
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost: float = Field(default=0.0, ge=0)
+    duration_ms: int = Field(default=0, ge=0)
+
+
+class LLMResponse(StrictModel):
+    text: str
+    model: str
+    mock: bool = False
+    usage: LLMUsage = Field(default_factory=LLMUsage)
+
+
+class LLMCallRecord(StrictModel):
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    role: str
+    model: str
+    mock: bool
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost: float = 0.0
+    duration_ms: int = 0
+
+
+class LLMConfig(StrictModel):
+    planner_model: str | None = None
+    executor_model: str | None = None
+    compressor_model: str | None = None
+    api_key: SecretStr | None = None
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "LLMConfig":
+        source = os.environ if env is None else env
+
+        def _get(name: str) -> str | None:
+            value = source.get(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            return None
+
+        raw_key = _get("LITELLM_API_KEY")
+        return cls(
+            planner_model=_get("PLANNER_MODEL"),
+            executor_model=_get("EXECUTOR_MODEL"),
+            compressor_model=_get("COMPRESSOR_MODEL"),
+            api_key=SecretStr(raw_key) if raw_key else None,
+        )
+
+    def model_for(self, role: LLMRole) -> str:
+        field_name, env_name = _ROLE_ENV[role]
+        model = getattr(self, field_name)
+        if not model:
+            raise LLMConfigurationError(
+                f"{env_name} is not set; configure it in the environment or .env"
+            )
+        return model
+
+    def api_key_value(self) -> str:
+        key = self.api_key.get_secret_value().strip() if self.api_key else ""
+        if not key or key == "your-key":
+            raise LLMConfigurationError(
+                "LITELLM_API_KEY is not set; configure it in the environment or .env"
+            )
+        return key
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _extract_text(raw: Any) -> str:
+    choices = _field(raw, "choices") or []
+    if not choices:
+        return ""
+    first = choices[0]
+    message = _field(first, "message")
+    content = _field(message, "content") if message is not None else _field(first, "text")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif hasattr(item, "text"):
+                parts.append(str(item.text))
+        return "".join(parts)
+    return "" if content is None else str(content)
+
+
+def _extract_usage(raw: Any) -> LLMUsage:
+    usage = _field(raw, "usage") or {}
+    prompt_tokens = int(_field(usage, "prompt_tokens", 0) or 0)
+    completion_tokens = int(_field(usage, "completion_tokens", 0) or 0)
+    total_tokens = int(
+        _field(usage, "total_tokens", prompt_tokens + completion_tokens)
+        or (prompt_tokens + completion_tokens)
+    )
+    hidden = _field(raw, "_hidden_params") or {}
+    cost_value = _field(hidden, "response_cost")
+    if cost_value is None:
+        try:
+            import litellm
+
+            cost_value = litellm.completion_cost(completion_response=raw)
+        except Exception:
+            cost_value = 0.0
+    try:
+        cost = max(0.0, float(cost_value or 0.0))
+    except (TypeError, ValueError):
+        cost = 0.0
+    return LLMUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cost=cost,
+    )
+
+
+def _redact(text: str, secret: str) -> str:
+    return text.replace(secret, "[REDACTED]") if secret else text
+
+
+class LLMClient:
+    """Call LiteLLM by role, or return offline mock responses without network access."""
+
+    def __init__(
+        self,
+        config: LLMConfig | None = None,
+        *,
+        mock: bool = False,
+        log_path: Path | str | None = None,
+        mock_handler: Callable[[str, list[dict[str, str]]], str] | None = None,
+        completion_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        _sanitize_no_proxy()
+        self.config = config or LLMConfig.from_env()
+        self.mock = mock
+        self.log_path = Path(log_path) if log_path is not None else None
+        self.mock_handler = mock_handler
+        self.completion_fn = completion_fn
+        self.calls: list[LLMResponse] = []
+
+    @staticmethod
+    def _normalize_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+        normalized: list[dict[str, str]] = []
+        for message in messages:
+            if not isinstance(message, Mapping):
+                raise ValueError("each message must be a mapping")
+            role = message.get("role")
+            content = message.get("content")
+            if not isinstance(role, str) or not role or not isinstance(content, str):
+                raise ValueError("each message needs string role and content")
+            normalized.append({"role": role, "content": content})
+        if not normalized:
+            raise ValueError("messages must not be empty")
+        return normalized
+
+    def _default_mock_text(self, role: str) -> str:
+        if role == "planner":
+            return json.dumps(
+                {
+                    "goal": "Inspect the task workspace and recover the access proof.",
+                    "hypothesis": "The task description indicates the proof can be recovered locally.",
+                    "allowed_tools": ["read_file", "submit_proof"],
+                    "max_executor_steps": 3,
+                    "success_criteria": "The local verifier accepts the access proof.",
+                },
+                ensure_ascii=False,
+            )
+        return "{}"
+
+    def _call_litellm(self, **call_kwargs: Any) -> Any:
+        import litellm
+
+        try:
+            return litellm.completion(**call_kwargs)
+        except Exception as exc:
+            # Some providers reject response_format; fall back once to text parsing.
+            if (
+                "response_format" in call_kwargs
+                and "response_format" in str(exc).lower()
+            ):
+                fallback = {
+                    key: value
+                    for key, value in call_kwargs.items()
+                    if key != "response_format"
+                }
+                return litellm.completion(**fallback)
+            raise
+
+    def complete(
+        self,
+        role: LLMRole,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
+        mock_response: str | None = None,
+    ) -> LLMResponse:
+        _sanitize_no_proxy()
+        if role not in _ROLE_ENV:
+            raise ValueError(f"unknown LLM role: {role!r}")
+        normalized = self._normalize_messages(messages)
+        started = time.perf_counter()
+        if self.mock:
+            if self.mock_handler is not None:
+                text = str(self.mock_handler(role, normalized))
+            elif mock_response is not None:
+                text = str(mock_response)
+            else:
+                text = self._default_mock_text(role)
+            response = LLMResponse(
+                text=text,
+                model=f"mock/{role}",
+                mock=True,
+                usage=LLMUsage(duration_ms=max(0, int(round((time.perf_counter() - started) * 1000)))),
+            )
+        else:
+            model = self.config.model_for(role)
+            api_key = self.config.api_key_value()
+            call_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": normalized,
+                "api_key": api_key,
+                "temperature": temperature,
+            }
+            if max_tokens is not None:
+                call_kwargs["max_tokens"] = max_tokens
+            if response_format is not None:
+                call_kwargs["response_format"] = response_format
+            try:
+                if self.completion_fn is not None:
+                    raw = self.completion_fn(**call_kwargs)
+                else:
+                    raw = self._call_litellm(**call_kwargs)
+            except LLMError:
+                raise
+            except Exception as exc:
+                message = _redact(str(exc), api_key)
+                raise LLMClientError(f"LLM call failed: {message}") from exc
+            usage = _extract_usage(raw)
+            usage.duration_ms = max(
+                0, int(round((time.perf_counter() - started) * 1000))
+            )
+            response = LLMResponse(
+                text=_extract_text(raw),
+                model=model,
+                mock=False,
+                usage=usage,
+            )
+
+        self.calls.append(response)
+        if self.log_path is not None:
+            record = LLMCallRecord(
+                role=role,
+                model=response.model,
+                mock=response.mock,
+                prompt_tokens=response.usage.prompt_tokens,
+                completion_tokens=response.usage.completion_tokens,
+                total_tokens=response.usage.total_tokens,
+                cost=response.usage.cost,
+                duration_ms=response.usage.duration_ms,
+            )
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(record.model_dump_json() + "\n")
+        return response

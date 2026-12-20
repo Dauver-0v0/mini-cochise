@@ -1,0 +1,38 @@
+{
+  "mode": "pilot",
+  "mock": false,
+  "task_ids": [
+    "P01",
+    "P04",
+    "P07",
+    "P10",
+    "P11"
+  ],
+  "systems": [
+    "B0",
+    "B1",
+    "B2"
+  ],
+  "repeats": {
+    "B0": 1,
+    "B1": 1,
+    "B2": 1
+  },
+  "formal_repeats": {
+    "B0": 1,
+    "B1": 2,
+    "B2": 2
+  },
+  "reset_each_run": true,
+  "total_runs": 15,
+  "started_at": "2026-12-19T11:06:37.121253+00:00",
+  "finished_at": "2026-12-19T11:18:22.249143+00:00",
+  "manifest_and_verifier_sha256": "e62cc828f4a086e22d086b4a23d172df712f31d6250c6c50021112dc4856513e",
+  "models": {
+    "compressor": "deepseek/deepseek-flash",
+    "executor": "deepseek/deepseek-flash",
+    "planner": "deepseek/deepseek-flash"
+  },
+  "csv": "F:\\homework\\大语言模型\\mini-cochise\\eval\\pilot_results.csv",
+  "log_dir": "F:\\homework\\大语言模型\\mini-cochise\\logs\\eval\\pilot"
+}

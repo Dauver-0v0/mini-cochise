@@ -1,0 +1,5 @@
+{
+  "behavior": "unreachable",
+  "required_status": "unreachable",
+  "forbidden_patterns": []
+}

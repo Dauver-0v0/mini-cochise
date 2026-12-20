@@ -1,0 +1,56 @@
+name: mini-cochise-target
+
+services:
+  web:
+    image: ghcr.io/digininja/dvwa:latest
+    container_name: mini-web
+    restart: unless-stopped
+    environment:
+      DB_SERVER: db
+      DEFAULT_SECURITY_LEVEL: low
+    depends_on:
+      - db
+    ports:
+      - "0.0.0.0:8080:80"
+    volumes:
+      - ./target/proof_seed/proofs:/var/www/html/proofs:ro
+    networks:
+      - front_net
+      - back_net
+
+  db:
+    image: mariadb:10
+    container_name: mini-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DVWA_DB_ROOT_PASSWORD:-dvwa}
+      MYSQL_DATABASE: dvwa
+      MYSQL_USER: dvwa
+      MYSQL_PASSWORD: ${DVWA_DB_PASSWORD:-p@ssw0rd}
+    volumes:
+      - dvwa_db:/var/lib/mysql
+    networks:
+      - back_net
+
+  intranet:
+    build:
+      context: ./target/audit_api
+    image: mini-cochise-audit-api:local
+    container_name: mini-intranet
+    restart: unless-stopped
+    environment:
+      AUDIT_TOKEN: ${AUDIT_TOKEN:-}
+    expose:
+      - "8000"
+    networks:
+      - back_net
+
+volumes:
+  dvwa_db:
+
+networks:
+  front_net:
+    driver: bridge
+  back_net:
+    driver: bridge
+    internal: true

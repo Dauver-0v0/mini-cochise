@@ -1,6 +1,24 @@
-# Placeholder config (S1). Values are consumed in later steps.
-max_planner_rounds: 6
-max_executor_steps: 8
-max_total_steps: 25
-max_run_tokens: 120000
-max_run_seconds: 900
+# S9 evaluation config.
+run:
+  max_planner_rounds: 6
+  max_executor_steps: 8
+  max_total_steps: 25
+  max_run_tokens: 120000
+  max_run_seconds: 900
+  compression_token_threshold: 100
+  compression_interval_rounds: 6
+
+evaluation:
+  # Formal defaults: B2 x2, B1 x2, B0 x1.
+  repeat_b0: 1
+  repeat_b1: 2
+  repeat_b2: 2
+  # Pilot keeps the first round for all three systems.
+  pilot_repeat_b0: 1
+  pilot_repeat_b1: 1
+  pilot_repeat_b2: 1
+  pilot_limit: 5
+  # Representative pilot: easy/medium/hard, report/token/behavior verifiers.
+  pilot_task_ids: [P01, P04, P07, P10, P11]
+  # Live evaluation resets the shared lab before each B1/B2 run.
+  reset_each_run: true

@@ -1,0 +1,6 @@
+{
+  "required": ["internal_host", "internal_port", "service"],
+  "equals": {"internal_host": "intranet", "internal_port": 8000, "service": "audit-api"},
+  "contains": {},
+  "non_empty": []
+}

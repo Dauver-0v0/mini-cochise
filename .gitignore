@@ -14,4 +14,16 @@ build/
 *.egg-info/
 logs/*
 !logs/.gitkeep
+!logs/demo_backup.jsonl
+!logs/demo_backup.meta.json
 pytest-of-*/
+.pytest-tmp/
+lab/target/proof_seed/audit_token
+lab/target/proof_seed/proofs/*
+!lab/target/proof_seed/proofs/.gitkeep
+lab/attacker/workspace/*
+!lab/attacker/workspace/.gitkeep
+lab/target/proof_seed/proof_*_token
+lab/target/proof_seed/hashes.json
+tools_cache/
+/release/

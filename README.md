@@ -6,7 +6,8 @@
 
 - Python >= 3.11
 - `uv`
-- Docker（后续容器化任务步骤使用）
+- Docker Desktop（运行宿主 attacker 容器）
+- VMware Workstation（运行目标 VM，Ubuntu 22.04/24.04）
 
 ## 快速开始
 
@@ -17,12 +18,225 @@ uv run python -m mini_cochise.cli --help
 uv run pytest -q
 ```
 
+## S13：一键启动与现场演示
+
+S13 后演示只开一个端口：`npm run build` 的产物由 FastAPI 在 `/` 托管，
+API 仍使用同一端口的 `/api/*`。正常演示不再需要单独运行 Vite。
+
+### 环境要求
+
+- Windows 10/11，PowerShell 7 或 Windows PowerShell 5.1
+- Python >= 3.11（建议由 `uv` 管理）
+- `uv`
+- Node.js >= 20 与 npm
+- Docker Desktop（Docker Engine 已启动）
+- VMware Workstation，目标 VM 为 Ubuntu 22.04/24.04，运行 DVWA + 内网 Audit API
+- 目标 VM 上已把 `lab/` 放到 `/opt/mini-cochise-lab` 并执行过 `bash target/reset.sh up`
+
+网络拓扑见 [lab/README.md](lab/README.md)：Windows 运行 attacker 容器和
+Mini Cochise 后端；目标 VM 只暴露 DVWA 的 `8080`，Audit API `8000` 只在 VM
+内部 `back_net`，不发布到宿主机。attacker 容器不挂 Docker socket，也看不到
+`proof_seed`。
+
+### 目标 VM 网络配置
+
+- 推荐 VMware **Bridged** 模式；NAT 也可用，但 Docker Desktop 必须能路由到
+  VM 地址。
+- 给目标 VM 固定 IP，并在 `.env` 写入 `TARGET_VM_IP`（例如本机实验环境是
+  `192.168.132.11`）。
+- 从 Windows 验证：
+  ```powershell
+  Test-NetConnection 192.168.132.11 -Port 8080
+  ```
+- 在 VM 内验证：
+  ```bash
+  cd /opt/mini-cochise-lab
+  bash target/reset.sh up
+  bash target/reset.sh reset
+  ```
+- 若要 `demo.ps1` 自动重置目标 VM，配置 SSH：
+  ```dotenv
+  TARGET_VM_SSH_HOST=192.168.132.11
+  TARGET_VM_SSH_USER=target
+  TARGET_VM_SSH_KEY=C:\Users\yourname\.ssh\id_ed25519
+  TARGET_VM_LAB_DIR=/opt/mini-cochise-lab
+  ```
+  SSH 用户需要能执行 VM 内的 `docker compose`。未配置 SSH 时，
+  `scripts/demo.ps1` 的重置会失败并给出提示；可以手动在 VM 中执行
+  `bash target/reset.sh reset`，再运行 `demo.ps1 -SkipReset`。
+
+### 配置 `.env`
+
+复制 `.env.example` 为 `.env`，填入模型服务配置。一个可用的示例：
+
+```dotenv
+PLANNER_MODEL=deepseek/deepseek-flash
+EXECUTOR_MODEL=deepseek/deepseek-flash
+COMPRESSOR_MODEL=deepseek/deepseek-flash
+LITELLM_API_KEY=your-model-provider-key
+MINI_COCHISE_MODE=live
+MINI_COCHISE_PORT=8000
+
+TARGET_VM_IP=192.168.132.11
+TARGET_WEB_PORT=8080
+TARGET_VM_SSH_HOST=192.168.132.11
+TARGET_VM_SSH_USER=target
+TARGET_VM_SSH_KEY=C:\Users\yourname\.ssh\id_ed25519
+TARGET_VM_LAB_DIR=/opt/mini-cochise-lab
+```
+
+可选：`GITHUB_TOKEN` 用于 Tool Rack 接入公开 GitHub 仓库时的 API 额度；
+`GITHUB_PROXY` 或系统代理用于 GitHub 网络。真实 Key/Token 只放 `.env` 或
+环境变量，不提交到 Git。
+
+### 启动命令
+
+```powershell
+Set-Location "F:\homework\大语言模型\mini-cochise"
+uv sync
+powershell -ExecutionPolicy Bypass -File scripts\check_env.ps1
+powershell -ExecutionPolicy Bypass -File scripts\start.ps1
+powershell -ExecutionPolicy Bypass -File scripts\demo.ps1 -TaskId P01 -Mode live
+```
+
+`start.ps1` 会检查 Docker 和目标 VM、启动 attacker 容器（若未运行）、读取
+`.env`、执行 `npm run build`、在 `127.0.0.1:8000` 启动 FastAPI 并打开浏览器。
+如果 8000 被占用，先停止旧进程，或使用 `-Port 8010`。单端口模式下：
+
+```text
+http://127.0.0.1:8000/       -> 前端 SPA
+http://127.0.0.1:8000/api/   -> FastAPI
+```
+
+`demo.ps1` 默认使用正式任务 `P01` 和 `live` 模式；它会调用
+`POST /api/lab/reset` 重置 attacker 容器与目标 VM，再创建固定任务 session，
+打印并打开 `http://127.0.0.1:8000/session/<session-id>`。脚本会拒绝
+非 `P01`–`P12` 的任务，并在 `live_configured=false` 时阻止 live 演示，
+避免用 mock 或预录结果冒充现场运行。
+
+### Demo 输入与预期输出
+
+输入：任务 `P01`（来自 `tasks/manifest.json` 的正式测试集），模式 `live`；
+目标 VM 的 `8080` Web 服务。
+
+预期输出：
+
+```text
+Mini Cochise is running:
+  UI + API : http://127.0.0.1:8000/
+  ...
+Demo session started.
+  Task     : P01 (...)
+  Mode     : live
+  Session  : sess-...
+  URL      : http://127.0.0.1:8000/session/sess-...
+```
+
+在 Session Workspace 中应看到 `run_start`、Planner 规划、`http_request` /
+`submit_proof` 的 `tool_call`/`tool_result`、`verifier` 事件，最终
+`success=true`、`stop_reason=verifier_accepted`。完整轨迹写入
+`logs/sessions/sess-*.jsonl`。
+
+现场演示的备用轨迹：`logs/demo_backup.jsonl`（取自 S13 实时 P01 live demo，
+`verifier_accepted`，不是 mock，也不是预录冒充实时；源 session 为
+`sess-20261219-145251-d0e94a`）。
+30 秒截图序列：`web/screenshots/demo-sequence/demo-30s.gif`，说明见
+[storyboard.md](web/screenshots/demo-sequence/storyboard.md)。
+
+### 故障处理
+
+- **目标 VM 不可达**：确认 VM 已启动；`Test-NetConnection <IP> -Port 8080`；
+  检查 VMware 网络模式、VM 防火墙和 `bash target/reset.sh up`。
+- **attacker 容器不在运行**：
+  `docker compose -f lab/attacker.compose.yml up -d`，然后
+  `uv run python -m mini_cochise.cli lab-smoke`。
+- **容器隔离检查失败**：确认 `mini-attacker` 未挂载 `/var/run/docker.sock`，
+  且容器内不存在 `/opt/mini-cochise-lab/target/proof_seed`；重新创建容器。
+- **Live 演示被阻止**：`.env` 缺少模型或 Key，或修改 `.env` 后未重启后端；
+  重新运行 `scripts/start.ps1`，并确认 `/api/settings` 的
+  `live_configured=true`。
+- **端口 8000 被占用**：停止旧服务，或用
+  `scripts/start.ps1 -Port 8010`，并把 `demo.ps1` 的 `-BaseUrl` 改为
+  `http://127.0.0.1:8010`。
+- **前端空白或 `/` 返回 503**：在 `web/` 执行 `npm run build`，再重启后端。
+- **demo 重置失败**：检查 `.env` 中的 `TARGET_VM_SSH_*`、SSH 用户是否能执行
+  VM 内 Docker；也可以手动 `bash target/reset.sh reset` 后使用
+  `demo.ps1 -SkipReset`（仅用于已手动重置的情况）。
+- **GitHub 获取 metadata 返回 403**：在 `.env` 配置 `GITHUB_TOKEN`，并确认
+  代理（`GITHUB_PROXY` 或 Windows 系统代理）可用。
+
+## 真实红队 Agent：自定义目标
+
+工作台不再局限于 `P01`。`start-agent.ps1` 不要求预先配置 VM 靶场，启动后在
+页面填写目标地址和检测指令即可启动真实 live 会话：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1
+```
+
+- 目标地址必须是 `http://` 或 `https://` 的绝对 URL；默认 scope 从该 URL 的
+  host/port 生成。
+- 页面选择“实时”，填写“检测指令”，点击“启动检测”。请求会创建 `C-xxxxxxxx`
+  类型的自定义任务，Planner/Executor 会真实调用 `run_shell`、
+  `http_request`、`read_file` 或已启用外部工具。
+- 目标必须能从 `mini-attacker` 容器访问；Windows 宿主上的临时服务可用
+  `http://host.docker.internal:PORT/`。
+- 开放式检测没有固定 proof verifier，结束后显示“检测结束”，`success` 字段为
+  `false`；正式 `P01`–`P12` 才使用 `verifier_accepted`。
+- 目标配置、指令、预算和执行事件写入 session JSONL；后续的报告、人工复核、
+  工具确认门、RoE 和 RedAmon 风格项目工作区见
+  [docs/frontend-review-plan.md](docs/frontend-review-plan.md)。
+
+发布包可通过 `uv run python scripts/package_release.py --version 0.4.0` 生成；
+默认放在 `release/`，不包含 VM 靶场、`.env`、日志、缓存和密钥。Git 标签
+`v*` 会触发 `.github/workflows/release.yml` 创建 GitHub Release。
+
 ## 当前状态
 
-S2：已实现 pydantic 任务/运行模型、`tasks/manifest.json` 加载与路径校验、确定性 SHA-256 verifier，以及 3 个合成 smoke 任务（T00–T02）。`list-tasks` 可列出任务；其余 6 个 CLI 子命令仍为占位。
+S2/S2.5：已实现 pydantic 任务/运行模型、`tasks/manifest.json` 加载与路径校验、确定性 SHA-256 verifier，以及 3 个合成 smoke 任务（T00–T02）。任务模型支持本地任务与 VM 靶机任务（`TargetSpec`，含 host、web_port、scheme、base_url、scope、reset），verifier 类型支持 `sha256`、`token_hash`、`report_fields`、`behavior`。
+
+S3：已实现 VM 靶场与工具层。目标 VM（VMware Workstation）内运行 DVWA + 内网 Audit API，Windows 主机运行 attacker 容器；提供 `VmLabEnvironment`、`ToolRegistry`（`run_shell`、`read_file`、`http_request`、`submit_proof`）和 `lab-smoke` 命令。靶场部署见 [lab/README.md](lab/README.md)。
+
+S4：已实现 `LLMClient`（LiteLLM 实时调用、usage/token/cost/耗时记录、API Key 脱敏、离线 mock）与 `Planner`（prompt、PlannerTaskSpec 校验、非法 JSON 修复重试 1 次、format_error）。CLI `plan` 支持 `--mock` / `--live`。
+
+S5：已实现 Executor、Controller、最小 Knowledge Base、事件日志与 `run` 命令，支持 `--task`、`--config`、`--mock`、`--live`、`--max-steps`。T00 的 mock 与 DeepSeek live 纵向闭环均可完成并写入 `logs/run-*.jsonl`。
+
+S6：已扩展 Knowledge Base（按 type/keyword/最近 N 条查询、重复尝试去重、每次运行持久化到 `logs/<run_id>/kb.json`），并实现基于阈值或每 6 轮的上下文压缩器；压缩结果保留 `evidence_event` 可追溯性，写入 `context_compaction` 事件和压缩前后 token 数。
+
+S7：已实现 `replay`（按时间重放 JSONL，不调用 LLM）与 `analyze`（成功率、平均步数/工具调用/token/耗时、成本、人工干预、失败分类和 CSV 导出）。
+
+S8：已定义正式授权渗透任务 P01–P12（DVWA + 内网 Audit API），扩展 `TaskManifest`（objective/credentials/reset/estimated_steps），实现 `token_hash`、`report_fields`、`behavior` verifier，以及目标 VM 上的 DVWA 初始化、低权限账号、proof seeds 和数据库 proof 注入脚本。P03–P09 已补齐低权限测试账号；P12 的 `submit_proof` 事件回环已修复；`run --reset` 可在运行前重置共享靶场。
+
+S9：已实现 B0（单次 LLM，无工具）、B1（扁平 ReAct，有工具循环，无 Planner/KB/压缩）、B2（Mini Cochise）三套共用 manifest、verifier 和 JSONL 格式的评测系统；新增 `eval` CLI、5 题 pilot、正式重复次数、CSV/报告/元数据输出和任务/verifier 冻结哈希校验。已完成 live pilot（15 次）和 formal（60 次）评测：B0 1/12、B1 11/24、B2 8/24；B2 未超过 B1，失败分析见 [eval/failure_analysis.md](eval/failure_analysis.md)。实现说明见 [docs/s9-evaluation.md](docs/s9-evaluation.md)。
+
+S10：已在 [web/](web/) 创建独立的 React + TypeScript + Vite 战术终端 Hub 原型（全 mock 数据，不接后端）。首页包含居中的 SESSION 主按钮、六个可打开 Drawer 的小入口、切角面板、状态环、网格与扫描线；`/session/:id` 为占位工作区。说明见 [web/README.md](web/README.md)。
+
+S11：已实现 FastAPI + SSE 后端和 Session Workspace。`serve` 提供会话创建/状态/事件流/停止/重试及 tools、artifacts、failures、knowledge、settings API；前端 SESSION 按钮调用 `POST /api/sessions`，工作区显示任务节点图、节点输入/工具/观察/证据 ID、实时事件流，并支持停止、重试、刷新恢复与空状态。mock 与 live 两种会话模式均已验证。说明见 [docs/s11-api.md](docs/s11-api.md)。
+
+S12：六个入口已接入真实后端数据：工具注册表与健康检查、scope/种子/日志资产、历史 session 与 JSONL 轨迹、日志生成失败记录及 replay、KB 事实搜索、运行配置与持久化偏好。设置页只显示 API Key 的配置状态。说明见 [docs/s12-data.md](docs/s12-data.md)。
+
+S12A：新增 SQLite AssetRegistry 与 AssetExtractor（scope、compose、nmap/curl/HTTP/工具输出抽取，observation 历史保留，关系边和 finding 带 evidence）以及 GitHub 工具接入服务。`tools_cache/` 固定缓存 clone/build/metadata，构建与 healthcheck 在隔离容器内完成；支持 Dockerfile、Go/Python/Node CLI、HTTP API 与预构建镜像，启用后的外部工具会进入 Planner/Executor。ffuf 已真实接入、启用并完成一次真实调用；接入失败保留旧版 ready manifest，支持 `GITHUB_TOKEN`、代理和离线 metadata 缓存。说明见 [docs/s12a-platform.md](docs/s12a-platform.md)。
+
+S13：已实现单端口部署和现场演示脚本：FastAPI 托管 `web/dist` 并提供 SPA
+回退；`scripts/start.ps1` 一键检查环境、构建前端、启动后端并打开浏览器；
+`scripts/demo.ps1` 重置靶场并启动正式任务 `P01` 的 live session；
+`scripts/check_env.ps1` 检查 Python/uv/Node/Docker、attacker 隔离、目标 VM
+Web 端口和 API 配置。备用轨迹与 30 秒截图序列见 `logs/demo_backup.jsonl`
+和 `web/screenshots/demo-sequence/`。验证记录：S13 实时 P01 demo 完成
+`verifier_accepted`（2 steps，12.343s）；在干净目录完成 `uv sync`、
+`check_env.ps1`、`start.ps1`（单端口 200）、`demo.ps1` 机制冒烟和测试
+（150 passed, 4 skipped；无历史日志时日志型测试跳过）。
 
 ```powershell
 uv run python -m mini_cochise.cli list-tasks
+uv run python -m mini_cochise.cli lab-smoke
+uv run python -m mini_cochise.cli serve --host 127.0.0.1 --port 8000
+uv run python -m mini_cochise.cli plan --task P01 --mock
+uv run python -m mini_cochise.cli run --task P01 --config configs/demo.yaml --mock
+uv run python -m mini_cochise.cli run --task P12 --config configs/demo.yaml --mock --reset
+uv run python -m mini_cochise.cli eval --config configs/eval.yaml --limit 5 --pilot --mock
+uv run python -m mini_cochise.cli replay logs/run_example.jsonl
+uv run python -m mini_cochise.cli analyze logs --out eval/smoke_results.csv
 ```
 
 ## 目录结构
@@ -34,6 +248,7 @@ mini-cochise/
 ├─ configs/
 ├─ docs/
 ├─ eval/
+├─ lab/                # 目标 VM Compose、Audit API、attacker 容器
 ├─ logs/
 ├─ scripts/
 ├─ src/mini_cochise/
@@ -43,4 +258,4 @@ mini-cochise/
 
 ## 配置
 
-复制 `.env.example` 为 `.env` 后填入自己的模型与 API Key；不要提交 `.env`。
+复制 `.env.example` 为 `.env` 后填入自己的模型、API Key 与 `TARGET_VM_IP` 等靶场变量；不要提交 `.env`。

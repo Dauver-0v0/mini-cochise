@@ -1,0 +1,8 @@
+run_id,task_id,system,success,steps,tool_calls,prompt_tokens,completion_tokens,duration_s,cost,stop_reason,failure_type
+run-20261219-082924-a0436a,T00,mini-cochise-mock,true,2,2,0,0,0.0,0.0,verifier_accepted,
+run-20261219-082927-6bda39,T00,mini-cochise-live,false,6,6,8527,613,19.718,0.00110119,no_progress,wrong_hypothesis
+run-20261219-083049-763ed4,T00,mini-cochise-live,true,7,7,10259,596,11.344,0.00127552,verifier_accepted,
+run-20261219-084213-120046,T01,mini-cochise-live,false,6,6,8924,614,16.046,0.00106726,planning_loop,planning_loop
+run-20261219-084255-a63ba5,T01,mini-cochise-live,true,5,5,7885,441,11.015,0.00093932,verifier_accepted,
+run-20261219-084326-30c1bc,T01,mini-cochise-live,true,3,3,4269,381,7.39,0.00060553,verifier_accepted,
+run-20261219-083045-394a4a,T00,mini-cochise-mock,true,2,2,0,0,0.0,0.0,verifier_accepted,

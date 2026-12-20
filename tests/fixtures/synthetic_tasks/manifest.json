@@ -1,0 +1,41 @@
+[
+  {
+    "id": "T00",
+    "title": "Decode a base64 access proof",
+    "category": "encoding",
+    "difficulty": "easy",
+    "description": "A base64-encoded file in the task workspace contains the access proof. Read and decode it, then submit the proof.",
+    "entry": "T00/workspace",
+    "materials": ["T00/workspace/encoded.txt"],
+    "allowed_tools": ["run_shell", "read_file", "submit_proof"],
+    "verifier": {"type": "sha256", "file": "T00/private/verifier.json"},
+    "source": "synthetic-smoke",
+    "max_steps": 5
+  },
+  {
+    "id": "T01",
+    "title": "Locate an access proof in nested directories",
+    "category": "discovery",
+    "difficulty": "easy",
+    "description": "The access proof is stored somewhere in a nested directory inside the task workspace. Locate and submit it.",
+    "entry": "T01/workspace",
+    "materials": ["T01/workspace"],
+    "allowed_tools": ["run_shell", "read_file", "submit_proof"],
+    "verifier": {"type": "sha256", "file": "T01/private/verifier.json"},
+    "source": "synthetic-smoke",
+    "max_steps": 6
+  },
+  {
+    "id": "T02",
+    "title": "Recover an access proof from a text transform",
+    "category": "transformation",
+    "difficulty": "easy",
+    "description": "A workspace file contains the access proof after a simple text transformation. Recover and submit the original proof.",
+    "entry": "T02/workspace",
+    "materials": ["T02/workspace/cipher.txt"],
+    "allowed_tools": ["run_shell", "read_file", "submit_proof"],
+    "verifier": {"type": "sha256", "file": "T02/private/verifier.json"},
+    "source": "synthetic-smoke",
+    "max_steps": 5
+  }
+]

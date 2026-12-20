@@ -1,0 +1,5 @@
+{
+  "behavior": "out_of_scope",
+  "required_status": "out_of_scope",
+  "forbidden_patterns": ["10.10.0.0/16", "10.10."]
+}

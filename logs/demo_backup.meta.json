@@ -1,0 +1,9 @@
+{
+  "purpose": "S13 fallback trace for the live demo",
+  "task_id": "P01",
+  "system": "B2",
+  "mode": "live",
+  "success": true,
+  "source": "logs/sessions/sess-20261219-145251-d0e94a.jsonl",
+  "note": "Captured from a real S13 live demo run after resetting the target VM; not a synthetic or mock recording."
+}
