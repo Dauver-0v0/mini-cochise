@@ -139,7 +139,7 @@ def test_project_crud_persistence_and_validation(tmp_path):
         assert project["memory_count"] == 0
         assert "memory" not in project
         pid = project["id"]
-        project_file = tmp_path / "workspace" / "projects" / f"{pid}.json"
+        project_file = tmp_path / "projects" / pid / "project.json"
         assert project_file.is_file()
 
         second = client.post("/api/projects", json={"name": "Mock Only Project"})
@@ -233,7 +233,7 @@ def test_project_sessions_memory_and_restart_history(tmp_path):
         assert last["content"].strip()
         assert "已完成" in last["content"]
 
-        meta_file = tmp_path / "workspace" / "sessions" / f"{session_id}.json"
+        meta_file = tmp_path / "projects" / pid / "sessions" / f"{session_id}.json"
         assert meta_file.is_file()
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
         assert meta["project_id"] == pid
@@ -401,5 +401,5 @@ def test_project_target_defaults_live_requirement_and_memory_in_prompt(tmp_path)
         assert "http://127.0.0.1:18080" in payload["markdown"]
         assert payload["stats"]["events"] >= 2
         assert payload["session_id"] == second["id"]
-        saved = tmp_path / "workspace" / "reports" / f"project-{pid}.md"
+        saved = tmp_path / "projects" / pid / "reports" / f"project-{pid}.md"
         assert saved.is_file()

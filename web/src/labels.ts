@@ -1,5 +1,5 @@
 /**
- * Central UI label maps for Mini Cochise 0.6.1.
+ * Central UI label maps for Mini Cochise 0.6.2.
  * Backend field / enum values stay English; only UI copy is mapped here.
  */
 import type { PermissionMode, SessionRecord, ToolInfo } from "./api";
@@ -279,7 +279,7 @@ export function jobStatusLabel(status?: string | null): string {
   return JOB_STATUS_LABELS[raw] ?? raw;
 }
 
-/** Normalizes the 0.6.1 `agent_tools` entries and older tool lists. */
+/** Normalizes the `agent_tools` entries and older tool lists. */
 export function agentToolId(entry: unknown): string | null {
   if (typeof entry === "string") return entry.trim() || null;
   if (!entry || typeof entry !== "object") return null;
@@ -295,10 +295,53 @@ export function agentToolKind(
   id: string,
   builtin: ToolInfo[],
   plugins: Array<{ id: string; name: string }>,
-): "builtin" | "plugin" {
+): "builtin" | "plugin" | "mcp" {
+  if (id.startsWith("mcp__")) return "mcp";
   if (builtin.some((tool) => tool.name === id)) return "builtin";
   if (plugins.some((tool) => tool.id === id || tool.name === id)) return "plugin";
   return "plugin";
+}
+
+export function agentToolKindLabel(kind: "builtin" | "plugin" | "mcp"): string {
+  return kind === "builtin" ? "内置" : kind === "mcp" ? "MCP" : "插件";
+}
+
+/* ------------------------------------------------------------------ */
+/* 0.6.2 MCP servers / skills                                          */
+/* ------------------------------------------------------------------ */
+
+const MCP_STATUS_LABELS: Record<string, string> = {
+  ready: "就绪",
+  failed: "失败",
+  unknown: "未知",
+};
+
+export function mcpStatusLabel(status?: string | null): string {
+  const raw = (status ?? "").trim();
+  if (!raw) return "未知";
+  return MCP_STATUS_LABELS[raw.toLowerCase()] ?? raw;
+}
+
+export function mcpStatusTone(status?: string | null): "ok" | "warn" | "bad" {
+  const key = (status ?? "").trim().toLowerCase();
+  if (key === "ready") return "ok";
+  if (key === "failed") return "bad";
+  return "warn";
+}
+
+/** Only `[A-Za-z0-9_-]` survives; everything else becomes `_`. */
+export function sanitizeMcpPart(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+/**
+ * Registered MCP tool name: `mcp__<sanitized server_id>__<sanitized tool_name>`.
+ * If the backend already returned the composed name in `tools[].name`, keep it.
+ */
+export function mcpToolFullName(serverId: string, toolName: string): string {
+  const prefix = `mcp__${sanitizeMcpPart(serverId)}__`;
+  if (toolName.startsWith(prefix)) return toolName;
+  return `${prefix}${sanitizeMcpPart(toolName)}`;
 }
 
 /* ------------------------------------------------------------------ */

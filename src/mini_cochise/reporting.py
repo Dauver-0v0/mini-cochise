@@ -648,8 +648,36 @@ def build_memory_text(
     return redact_text(head, secrets)[:max_chars]
 
 
-def save_report(data_dir: Path | str, report: dict[str, Any], key: str) -> tuple[Path, Path]:
-    reports_dir = Path(data_dir) / "reports"
+def save_report(
+    data_dir: Path | str,
+    report: dict[str, Any],
+    key: str,
+    project_id: str | None = None,
+    *,
+    data_root: Path | str | None = None,
+) -> tuple[Path, Path]:
+    """Persist a report.
+
+    With ``project_id`` the files go to ``<data_root>/projects/<pid>/reports/``
+    (``data_root`` defaults to the global data directory; when the caller
+    passes the legacy workspace directory its parent is used). Without a
+    project the legacy ``<data_root>/workspace/reports/`` location is kept.
+    """
+
+    base = Path(data_dir)
+    if data_root is not None:
+        root = Path(data_root)
+    elif base.name == "workspace":
+        root = base.parent
+    else:
+        root = base
+    if project_id:
+        from .layout import DataLayout, require_safe_id
+
+        require_safe_id(project_id, "project id")
+        reports_dir = DataLayout(root).project_reports_dir(project_id)
+    else:
+        reports_dir = root / "workspace" / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     safe_key = re.sub(r"[^A-Za-z0-9._-]+", "-", key) or "report"
     json_path = reports_dir / f"{safe_key}.json"

@@ -15,6 +15,7 @@ from .llm_client import (
     LLMUsage,
 )
 from .models import PlannerTaskSpec, StrictModel, TaskManifest
+from .skills_store import normalize_skill_context
 
 DEFAULT_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "planner.md"
 CUSTOM_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "planner_custom.md"
@@ -98,6 +99,7 @@ class Planner:
         kb_summary: str | dict[str, JsonValue] = "",
         budget: PlannerBudget | None = None,
         external_tools: list[dict[str, Any]] | None = None,
+        skills: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, str]]:
         budget = budget or PlannerBudget()
         task_payload: dict[str, object] = {
@@ -117,12 +119,20 @@ class Planner:
             task_payload["entry"] = task.entry
             task_payload["target"] = task.target.model_dump()
             task_payload["scope"] = task.scope
+        skill_context = normalize_skill_context(skills)
+        if skill_context and isinstance(kb_summary, dict) and "skills" in kb_summary:
+            # Avoid duplicating the same skill context (Controller supplies both).
+            kb_summary = {
+                key: value for key, value in kb_summary.items() if key != "skills"
+            }
         context = {
             "task": task_payload,
             "kb_summary": kb_summary,
             "remaining_budget": budget.model_dump(),
             "reasoning_effort": getattr(self.client, "reasoning_effort", "auto"),
         }
+        if skill_context:
+            context["skills"] = skill_context
         if external_tools:
             context["external_tools"] = external_tools
         return [
@@ -210,6 +220,7 @@ class Planner:
         kb_summary: str | dict[str, JsonValue] = "",
         budget: PlannerBudget | None = None,
         external_tools: list[dict[str, Any]] | None = None,
+        skills: list[dict[str, Any]] | None = None,
     ) -> PlannerResult:
         budget = budget or PlannerBudget()
         messages = self.build_messages(
@@ -217,6 +228,7 @@ class Planner:
             kb_summary=kb_summary,
             budget=budget,
             external_tools=external_tools,
+            skills=skills,
         )
         external_names = {
             str(item.get("name"))

@@ -71,6 +71,10 @@ def test_tools_api_groups_unsupported_and_agent_tools(tmp_path, monkeypatch):
         }
         assert payload["groups"]["builtin"] == payload["tools"]
         assert payload["groups"]["plugins"] == payload["external_tools"]
+        # 0.6.2: MCP servers are a first-class group (empty here) and skills/MCP
+        # are no longer reported as unsupported.
+        assert payload["groups"]["mcp"] == []
+        assert payload["unsupported"] == []
         assert all(item["kind"] == "builtin" for item in payload["tools"])
         assert all(item["kind"] == "plugin" for item in payload["external_tools"])
         assert {item["name"] for item in payload["tools"]} == {
@@ -83,11 +87,6 @@ def test_tools_api_groups_unsupported_and_agent_tools(tmp_path, monkeypatch):
             "demo__tool",
             "broken__tool",
         }
-        unsupported = {item["id"]: item for item in payload["unsupported"]}
-        assert set(unsupported) == {"mcp", "skill"}
-        for item in unsupported.values():
-            assert set(item) == {"id", "label", "reason"}
-            assert item["label"] and item["reason"]
         # No fake executable entries for MCP or skills anywhere.
         names = {item["name"] for item in payload["tools"]} | {
             item["id"] for item in payload["external_tools"]

@@ -229,6 +229,9 @@ def storage_info() -> dict[str, Any]:
         or live["source"] != DATA_DIR_SOURCE
         or str(live["data_dir"]) != DATA_DIR_SETTING
     )
+    from .layout import LAYOUT_NAME
+    from .migration import migration_status
+
     return {
         "data_dir": DATA_DIR_SETTING,
         "resolved_path": str(DATA_DIR),
@@ -240,6 +243,8 @@ def storage_info() -> dict[str, Any]:
         "config_path": project_relative(STORAGE_CONFIG_PATH),
         "executable": sys.executable,
         "restart_required": bool(restart_required),
+        "layout": LAYOUT_NAME,
+        "migration": migration_status(DATA_DIR),
     }
 
 

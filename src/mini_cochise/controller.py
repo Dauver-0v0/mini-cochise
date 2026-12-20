@@ -23,6 +23,7 @@ from .logger import EventLogger
 from .models import Event, StrictModel, TaskManifest, ToolResult
 from .planner import Planner, PlannerBudget, PlannerResult
 from .run_config import RunConfig
+from .skills_store import normalize_skill_context
 from . import storage_paths
 from .storage import redact_text, redact_value
 from .tasks import TASKS_DIR, ManifestError
@@ -111,6 +112,7 @@ class Controller:
         recon_enabled: bool = False,
         team_enabled: bool = False,
         permission_mode: str = "sandbox",
+        skills: list[dict[str, Any]] | None = None,
     ) -> None:
         self.task = task
         self.config = config
@@ -118,6 +120,7 @@ class Controller:
         self.tools = tools
         self.logger = logger
         self.kb = kb
+        self.skills = normalize_skill_context(skills)
         self.run_dir = Path(run_dir) if run_dir is not None else None
         self.tasks_dir = Path(tasks_dir)
         self.budget = budget or RunBudget(
@@ -137,7 +140,16 @@ class Controller:
             budget=self.budget,
             stop_event=stop_event,
             confirmation_callback=confirmation_callback,
+            skills=self.skills,
         )
+        if self.skills:
+            # Make sure an injected Executor also sees the selected skills.
+            existing = getattr(self.executor, "skills", None)
+            if existing is not None and not existing:
+                try:
+                    self.executor.skills = list(self.skills)
+                except Exception:
+                    pass
         self.compressor = compressor or Compressor(client)
         self.verifier_fn = verifier_fn
         self.stop_event = stop_event
@@ -199,6 +211,8 @@ class Controller:
             context["chat_history"] = self.chat_history[-10:]
         if self.team_briefing is not None:
             context["team_briefing"] = self.team_briefing
+        if self.skills:
+            context["skills"] = self.skills
         return context
 
     def _drain_operator_messages(self) -> None:
@@ -639,6 +653,10 @@ class Controller:
                     self.planner.plan
                 ).parameters:
                     plan_kwargs["external_tools"] = self._allowed_external_capabilities()
+                if self.skills and "skills" in inspect.signature(
+                    self.planner.plan
+                ).parameters:
+                    plan_kwargs["skills"] = self.skills
                 planner_result = self.planner.plan(self._planner_task(), **plan_kwargs)
             except LLMConfigurationError as exc:
                 self.logger.emit(
@@ -802,6 +820,7 @@ def run_task(
     recon_enabled: bool = False,
     team_enabled: bool = False,
     permission_mode: str = "sandbox",
+    skills: list[dict[str, Any]] | None = None,
 ) -> RunReport:
     run_id = run_id or make_run_id()
     log_path = (
@@ -838,5 +857,6 @@ def run_task(
         recon_enabled=recon_enabled,
         team_enabled=team_enabled,
         permission_mode=permission_mode,
+        skills=skills,
     )
     return controller.run()

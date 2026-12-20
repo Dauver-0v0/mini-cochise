@@ -12,6 +12,8 @@ import {
   errorMessage,
   formatClock,
   formatDateTime,
+  formatTokens,
+  formatUsd,
   splitLines,
   splitTags,
 } from "./ui";
@@ -33,6 +35,9 @@ interface ProjectForm {
   requireConfirmation: boolean;
   confirmToolsText: string;
   roeNotes: string;
+  /* 0.6.2 project budget (0 = unlimited) */
+  budgetTokens: string;
+  budgetCost: string;
 }
 
 function formFromProject(project: Project): ProjectForm {
@@ -45,6 +50,8 @@ function formFromProject(project: Project): ProjectForm {
     requireConfirmation: Boolean(project.roe?.require_confirmation),
     confirmToolsText: (project.roe?.confirm_tools ?? ["run_shell"]).join("\n"),
     roeNotes: project.roe?.notes ?? "",
+    budgetTokens: String(project.budget_tokens ?? 0),
+    budgetCost: String(project.budget_cost ?? 0),
   };
 }
 
@@ -109,6 +116,20 @@ export function ProjectSettingsModal({
       setError("目标 URL 需以 http:// 或 https:// 开头");
       return;
     }
+    const budgetTokens = Number(form.budgetTokens.trim() || "0");
+    if (
+      !Number.isFinite(budgetTokens) ||
+      !Number.isInteger(budgetTokens) ||
+      budgetTokens < 0
+    ) {
+      setError("项目 Token 上限需为不小于 0 的整数（0 = 不限）");
+      return;
+    }
+    const budgetCost = Number(form.budgetCost.trim() || "0");
+    if (!Number.isFinite(budgetCost) || budgetCost < 0) {
+      setError("项目费用上限需为不小于 0 的数字（USD，0 = 不限）");
+      return;
+    }
     setSaving(true);
     setError("");
     setSaved("");
@@ -124,8 +145,11 @@ export function ProjectSettingsModal({
           confirm_tools: splitLines(form.confirmToolsText),
           notes: form.roeNotes.trim(),
         },
+        budget_tokens: budgetTokens,
+        budget_cost: budgetCost,
       });
       await onProjectUpdated(updated);
+      onRefresh();
       setSaved(`已保存 ${formatClock(new Date())}`);
     } catch (reason) {
       setError(errorMessage(reason, "保存项目设置失败"));
@@ -198,6 +222,12 @@ export function ProjectSettingsModal({
       </>
     );
 
+  const usage = project.usage;
+  const budgetTokensValue =
+    typeof project.budget_tokens === "number" ? project.budget_tokens : 0;
+  const budgetCostValue =
+    typeof project.budget_cost === "number" ? project.budget_cost : 0;
+
   return (
     <Modal
       open={open}
@@ -231,6 +261,45 @@ export function ProjectSettingsModal({
           id="project-panel-basic"
           aria-labelledby="project-tab-basic"
         >
+          <div className="detail-block project-usage" aria-label="项目累计用量">
+            <h3>累计用量与项目预算</h3>
+            {usage ? (
+              <div className="info-grid info-grid--four">
+                <div>
+                  <span>累计 Token</span>
+                  <strong>{formatTokens(usage.total_tokens)}</strong>
+                </div>
+                <div>
+                  <span>累计费用</span>
+                  <strong>{formatUsd(usage.total_cost)}</strong>
+                </div>
+                <div>
+                  <span>会话数</span>
+                  <strong>
+                    {usage.session_count}
+                    {typeof usage.running_sessions === "number" &&
+                    usage.running_sessions > 0
+                      ? ` · ${usage.running_sessions} 运行中`
+                      : ""}
+                  </strong>
+                </div>
+                <div>
+                  <span>当前上限</span>
+                  <strong>
+                    Token {budgetTokensValue > 0 ? formatTokens(budgetTokensValue) : "不限"} ·
+                    费用 {budgetCostValue > 0 ? formatUsd(budgetCostValue) : "不限"}
+                  </strong>
+                </div>
+              </div>
+            ) : (
+              <p className="muted">
+                当前后端未返回项目累计用量（旧版响应）；保存预算后仍会生效。
+              </p>
+            )}
+            <p className="field__hint">
+              项目累计用量按该项目全部会话的 Token 与费用汇总。达到或超过任一上限后，新的可执行会话（非「仅问答」）会被拒绝；「仅问答」会话不受预算限制。
+            </p>
+          </div>
           <div className="field">
             <label className="field__label" htmlFor="ps-name">
               项目名称 <span className="field__req">*</span>
@@ -293,6 +362,42 @@ export function ProjectSettingsModal({
               onChange={(event) => update("instructions", event.target.value)}
               placeholder="告诉 Agent 要检测什么、关注什么、产出什么"
             />
+          </div>
+          <div className="field">
+            <label className="field__label" htmlFor="ps-budget-tokens">
+              项目 Token 上限
+            </label>
+            <input
+              id="ps-budget-tokens"
+              type="number"
+              min={0}
+              step={1}
+              inputMode="numeric"
+              value={form.budgetTokens}
+              onChange={(event) => update("budgetTokens", event.target.value)}
+              placeholder="0"
+            />
+            <p className="field__hint">
+              0 = 不限。项目全部会话累计 Token 达到该值后，将阻止新的可执行会话启动/续跑；运行中会话的单次运行 Token 上限也会收敛到剩余额度。
+            </p>
+          </div>
+          <div className="field">
+            <label className="field__label" htmlFor="ps-budget-cost">
+              项目费用上限（USD）
+            </label>
+            <input
+              id="ps-budget-cost"
+              type="number"
+              min={0}
+              step="0.01"
+              inputMode="decimal"
+              value={form.budgetCost}
+              onChange={(event) => update("budgetCost", event.target.value)}
+              placeholder="0"
+            />
+            <p className="field__hint">
+              0 = 不限。项目全部会话累计费用（美元）达到该值后，将阻止新的可执行会话启动/续跑。
+            </p>
           </div>
           {saved ? <Feedback kind="ok">{saved}</Feedback> : null}
           {error ? <Feedback kind="error">{error}</Feedback> : null}

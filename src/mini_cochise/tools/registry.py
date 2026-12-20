@@ -106,6 +106,8 @@ class ToolRegistry:
         external_service: GitHubToolService | None = None,
         disabled_builtin_tools: Sequence[str] | None = None,
         allowed_tools: Sequence[str] | None = None,
+        mcp_service: Any = None,
+        stop_event: Any = None,
     ) -> None:
         self.runner = runner or SubprocessRunner()
         self.attacker_container = attacker_container
@@ -116,6 +118,8 @@ class ToolRegistry:
         self.logger = logger or LabLog(None)
         self.max_http_body_chars = max_http_body_chars
         self.external_service = external_service
+        self.mcp_service = mcp_service
+        self.stop_event = stop_event
         self.disabled_builtin_tools: set[str] = {
             str(name) for name in (disabled_builtin_tools or ()) if str(name) in TOOL_NAMES
         }
@@ -145,6 +149,8 @@ class ToolRegistry:
         tasks_dir: Path | str | None = None,
         disabled_builtin_tools: Sequence[str] | None = None,
         allowed_tools: Sequence[str] | None = None,
+        mcp_service: Any = None,
+        stop_event: Any = None,
     ) -> "ToolRegistry":
         return cls(
             runner=env.runner,
@@ -156,6 +162,8 @@ class ToolRegistry:
             logger=env.log,
             disabled_builtin_tools=disabled_builtin_tools,
             allowed_tools=allowed_tools,
+            mcp_service=mcp_service,
+            stop_event=stop_event,
         )
 
     @classmethod
@@ -164,6 +172,7 @@ class ToolRegistry:
         task: TaskManifest,
         *,
         runner: Any = None,
+        attacker_container: str = DEFAULT_ATTACKER_CONTAINER,
         workspace_dir: Path | str = ATTACKER_WORKSPACE,
         tasks_dir: Path | str | None = None,
         logger: LabLog | None = None,
@@ -171,6 +180,8 @@ class ToolRegistry:
         external_service: GitHubToolService | None = None,
         disabled_builtin_tools: Sequence[str] | None = None,
         allowed_tools: Sequence[str] | None = None,
+        mcp_service: Any = None,
+        stop_event: Any = None,
     ) -> "ToolRegistry":
         scope: list[str] = list(task.scope)
         if task.target is not None:
@@ -179,6 +190,7 @@ class ToolRegistry:
                     scope.append(entry)
         return cls(
             runner=runner,
+            attacker_container=attacker_container,
             workspace_dir=workspace_dir,
             scope=scope,
             task=task,
@@ -188,6 +200,8 @@ class ToolRegistry:
             external_service=external_service,
             disabled_builtin_tools=disabled_builtin_tools,
             allowed_tools=allowed_tools,
+            mcp_service=mcp_service,
+            stop_event=stop_event,
         )
 
     @property
@@ -205,6 +219,13 @@ class ToolRegistry:
                 for name in (manifest.name, manifest.id):
                     if name and name not in names:
                         names.append(name)
+        if self.mcp_service is not None:
+            for spec in self._enabled_mcp_specs():
+                name = str(spec.get("name") or "")
+                if name and self.allowed_tools is not None and name not in self.allowed_tools:
+                    continue
+                if name and name not in names:
+                    names.append(name)
         return names
 
     def _external_allowed(self, manifest: ToolManifest) -> bool:
@@ -212,28 +233,62 @@ class ToolRegistry:
             return True
         return manifest.name in self.allowed_tools or manifest.id in self.allowed_tools
 
-    def external_capabilities(self) -> list[dict[str, Any]]:
-        if self.external_service is None:
+    def _enabled_mcp_specs(self) -> list[dict[str, Any]]:
+        if self.mcp_service is None:
             return []
-        capabilities = self.external_service.planner_capabilities()
-        if self.allowed_tools is None:
-            return capabilities
-        by_id = {
-            manifest.id: manifest
-            for manifest in self.external_service.enabled_tools()
-        }
-        filtered: list[dict[str, Any]] = []
-        for item in capabilities:
-            if not isinstance(item, dict):
+        try:
+            specs = self.mcp_service.enabled_tool_specs()
+        except Exception:
+            return []
+        return [spec for spec in specs or [] if isinstance(spec, dict)]
+
+    def _mcp_capabilities(self) -> list[dict[str, Any]]:
+        capabilities: list[dict[str, Any]] = []
+        for spec in self._enabled_mcp_specs():
+            name = str(spec.get("name") or "")
+            if not name:
                 continue
-            manifest = by_id.get(str(item.get("id") or ""))
-            if manifest is not None and self._external_allowed(manifest):
-                filtered.append(item)
+            if self.allowed_tools is not None and name not in self.allowed_tools:
                 continue
-            names = {str(item.get("name") or ""), str(item.get("id") or "")}
-            if names & self.allowed_tools:
-                filtered.append(item)
-        return filtered
+            schema = spec.get("input_schema")
+            capabilities.append(
+                {
+                    "name": name,
+                    "id": name,
+                    "kind": "mcp",
+                    "server": spec.get("server_id") or spec.get("server") or "",
+                    "server_name": spec.get("server_name") or "",
+                    "description": str(spec.get("description") or ""),
+                    "capabilities": [str(spec.get("tool") or spec.get("tool_name") or "")],
+                    "args_schema": dict(schema) if isinstance(schema, dict) else {},
+                    "timeout_s": int(spec.get("timeout_s") or 30),
+                }
+            )
+        return capabilities
+
+    def external_capabilities(self) -> list[dict[str, Any]]:
+        capabilities: list[dict[str, Any]] = []
+        if self.external_service is not None:
+            raw = self.external_service.planner_capabilities()
+            if self.allowed_tools is None:
+                capabilities.extend(item for item in raw if isinstance(item, dict))
+            else:
+                by_id = {
+                    manifest.id: manifest
+                    for manifest in self.external_service.enabled_tools()
+                }
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    manifest = by_id.get(str(item.get("id") or ""))
+                    if manifest is not None and self._external_allowed(manifest):
+                        capabilities.append(item)
+                        continue
+                    names = {str(item.get("name") or ""), str(item.get("id") or "")}
+                    if names & self.allowed_tools:
+                        capabilities.append(item)
+        capabilities.extend(self._mcp_capabilities())
+        return capabilities
 
     def _log(
         self,
@@ -326,9 +381,20 @@ class ToolRegistry:
         if not isinstance(path, str) or not path.strip() or "\x00" in path:
             raise ValueError("path must be a non-empty string")
         normalized = path.replace("\\", "/")
-        if normalized == "/workspace" or normalized.startswith("/workspace/"):
-            relative = normalized[len("/workspace") :].lstrip("/")
-        else:
+        # Accept absolute container paths under /workspace or the configured
+        # container_workspace (e.g. /workspace/sessions/<sid> for fallback).
+        prefixes = ["/workspace"]
+        if self.container_workspace and self.container_workspace != "/":
+            prefixes.append(self.container_workspace.rstrip("/"))
+        relative: str | None = None
+        for prefix in sorted(set(prefixes), key=len, reverse=True):
+            if normalized == prefix:
+                relative = ""
+                break
+            if normalized.startswith(prefix + "/"):
+                relative = normalized[len(prefix) :].lstrip("/")
+                break
+        if relative is None:
             if Path(path).is_absolute():
                 raise ValueError("path must be inside the attacker workspace")
             relative = normalized
@@ -537,21 +603,31 @@ class ToolRegistry:
 
     def call(self, tool: str, args: dict[str, Any] | None = None) -> ToolResult:
         if tool not in TOOL_NAMES:
-            if self.external_service is None:
-                return _fail(tool, f"unknown tool: {tool}")
-            manifest = self.external_service.resolve_enabled(tool)
-            if manifest is None:
+            manifest = (
+                self.external_service.resolve_enabled(tool)
+                if self.external_service is not None
+                else None
+            )
+            if manifest is not None:
+                if not self._external_allowed(manifest):
+                    return _fail(tool, f"tool is not allowed for this task: {tool}")
+                if args is None:
+                    args = {}
+                if not isinstance(args, dict):
+                    return _fail(tool, "tool arguments must be a dictionary")
+                return self._call_external(manifest, args)
+            if self.mcp_service is not None and (
+                tool.startswith("mcp__") or self.mcp_service.resolve(tool) is not None
+            ):
+                return self._call_mcp(tool, args)
+            if self.external_service is not None and (
+                self.external_service.resolve_enabled(tool) is None
+            ):
                 return _fail(
                     tool,
                     f"external tool is not ready/enabled or does not exist: {tool}",
                 )
-            if not self._external_allowed(manifest):
-                return _fail(tool, f"tool is not allowed for this task: {tool}")
-            if args is None:
-                args = {}
-            if not isinstance(args, dict):
-                return _fail(tool, "tool arguments must be a dictionary")
-            return self._call_external(manifest, args)
+            return _fail(tool, f"unknown tool: {tool}")
         if tool in self.disabled_builtin_tools:
             return _fail(tool, f"tool is disabled: {tool}")
         if self.allowed_tools is not None and tool not in self.allowed_tools:
@@ -564,6 +640,47 @@ class ToolRegistry:
             return getattr(self, tool)(**args)
         except TypeError as exc:
             return _fail(tool, f"invalid arguments: {exc}")
+
+    def _call_mcp(self, tool: str, args: dict[str, Any] | None) -> ToolResult:
+        started = time.monotonic()
+        if self.allowed_tools is not None and tool not in self.allowed_tools:
+            return _fail(tool, f"tool is not allowed for this task: {tool}")
+        spec = None
+        try:
+            spec = self.mcp_service.resolve(tool)
+        except Exception:
+            spec = None
+        if spec is None:
+            return _fail(
+                tool,
+                f"MCP tool is not enabled, uniquely mapped or does not exist: {tool}",
+            )
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return _fail(tool, "tool arguments must be a dictionary")
+        # Compatibility: accept {"arguments": {...}} wrappers as direct args.
+        if set(args.keys()) == {"arguments"} and isinstance(args.get("arguments"), dict):
+            args = args["arguments"]
+        try:
+            result = self.mcp_service.call(
+                tool, args, stop_event=self.stop_event
+            )
+        except Exception as exc:  # noqa: BLE001 - tool failures are reported as data
+            result = _fail(tool, f"MCP call failed: {exc}")
+        if not isinstance(result, ToolResult):
+            result = _fail(tool, "MCP service returned an invalid result")
+        self._log(
+            tool,
+            result.ok,
+            time.monotonic() - started,
+            network="mcp",
+            detail={
+                "server": str(spec.get("server_id") or spec.get("server") or ""),
+                "tool": str(spec.get("tool") or spec.get("tool_name") or ""),
+            },
+        )
+        return result
 
     @staticmethod
     def _external_argv(args: dict[str, Any]) -> list[str]:

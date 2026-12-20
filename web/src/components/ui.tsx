@@ -153,6 +153,17 @@ export function formatDuration(seconds: number | null | undefined): string {
   return `${minutes} 分 ${rest} 秒`;
 }
 
+/** 0.6.2: grouped integer token counts, e.g. 120,000. */
+export function formatTokens(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—";
+  return Math.round(value).toLocaleString("zh-CN");
+}
+
+export function formatUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—";
+  return `$${Number(value).toFixed(4)}`;
+}
+
 /* ------------------------------------------------------------------ */
 /* Icons                                                               */
 /* ------------------------------------------------------------------ */

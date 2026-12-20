@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import os
+import shutil
 import threading
 import time
 import uuid
@@ -17,9 +19,12 @@ from typing import Any, Literal
 from .assets import AssetObservation
 from .controller import run_task
 from .graph import build_session_graph, merge_graphs
-from .lab import ATTACKER_WORKSPACE, PROJECT_ROOT
+from .lab import ATTACKER_WORKSPACE, DEFAULT_ATTACKER_CONTAINER, PROJECT_ROOT
+from .layout import DataLayout, is_safe_id, safe_move, safe_remove
 from .llm_client import LLMClient, LLMConfigurationError, LLMConfig, LLMClientError
 from .logger import EventLogger
+from .mcp_service import MCPManager
+from .skills_store import SkillSelectionError, SkillsStore, normalize_skill_context
 from .models import (
     PERMISSION_MODES,
     REASONING_EFFORTS,
@@ -29,7 +34,7 @@ from .models import (
     TaskManifest,
     ToolResult,
 )
-from .projects import ProjectStore, RoePolicy
+from .projects import ProjectBudgetExceeded, ProjectStore, RoePolicy
 from .reporting import (
     build_final_message,
     build_memory_text,
@@ -42,7 +47,7 @@ from .run_config import RunConfig, RunConfigError
 from .session_store import SessionStore
 from .settings_store import SettingsStore
 from . import storage_paths
-from .storage import redact_text, redact_value, utc_now_iso
+from .storage import read_json, redact_text, redact_value, utc_now_iso
 from .tasks import TASKS_DIR, ManifestError, load_task
 from .team import run_team_consultation
 from .tool_onboarding import GitHubToolService
@@ -51,9 +56,18 @@ from .tools import ToolRegistry
 SessionMode = Literal["mock", "live"]
 SessionStatus = Literal["pending", "running", "stopping", "completed", "failed", "stopped"]
 TERMINAL_STATUSES = {"completed", "failed", "stopped"}
+ACTIVE_STATUSES = {"pending", "running", "stopping"}
 SESSION_LOG_DIR = storage_paths.SESSION_LOG_DIR
 CUSTOM_TASK_CATEGORY = "custom-red-team"
 TITLE_MAX_LENGTH = 120
+
+
+class SessionActiveError(RuntimeError):
+    """Session is pending/running/stopping and cannot be deleted."""
+
+
+class ProjectActiveError(RuntimeError):
+    """Project still has an active session and its data cannot be deleted."""
 
 
 def _utc_now() -> datetime:
@@ -80,6 +94,14 @@ def _relative_path(path: Path) -> str:
         return path.resolve().relative_to(PROJECT_ROOT).as_posix()
     except ValueError:
         return str(path)
+
+
+def _path_within(root: Path, path: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _json_summary(event: Event) -> dict[str, Any]:
@@ -222,6 +244,7 @@ class SessionState:
     llm_client: LLMClient | None = None
     permission_mode: PermissionMode = "sandbox"
     pending_run_end_event: Event | None = None
+    skills: list[str] = field(default_factory=list)
 
 
 class SessionManager:
@@ -240,16 +263,20 @@ class SessionManager:
         tools_factory: Callable[[TaskManifest], Any] | None = None,
         llm_client_factory: Callable[[LLMConfig], LLMClient] | None = None,
         recon_default: bool = True,
+        runtime_enabled: bool | None = None,
+        runtime_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.tasks_dir = Path(tasks_dir).resolve()
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        self.data_dir = (
-            Path(data_dir)
-            if data_dir is not None
-            else self.log_dir.parent / "workspace"
-        )
+        if data_dir is not None:
+            self.data_dir = Path(data_dir)
+            self.data_root = self.data_dir.parent.resolve()
+        else:
+            self.data_dir = self.log_dir.parent / "workspace"
+            self.data_root = self.log_dir.parent.resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.layout = DataLayout(self.data_root)
         self.external_tool_service = external_tool_service
         self.sessions: dict[str, SessionState] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -260,9 +287,38 @@ class SessionManager:
         self.tools_factory = tools_factory
         self.llm_client_factory = llm_client_factory
         self.recon_default = bool(recon_default)
-        self.projects = ProjectStore(self.data_dir)
+        if runtime_enabled is None:
+            runtime_enabled = (
+                os.environ.get("MINI_COCHISE_PER_SESSION_RUNTIME", "").strip() == "1"
+            )
+        self.runtime_enabled = bool(runtime_enabled)
+        self.runtime_factory = runtime_factory
+        self._runtime: Any = None
+        self.projects = ProjectStore(self.data_root)
         self.settings_store = SettingsStore(self.data_dir, completion_fn=completion_fn)
-        self.session_store = SessionStore(self.data_dir)
+        # 0.6.2 global files (skills.json / mcp_servers.json) live at the layout
+        # root next to projects/ and _trash/ (same root as storage_paths.DATA_DIR
+        # in production). Legacy copies under workspace/ are still read.
+        skills_root = self.data_root
+        if (
+            not (skills_root / "skills.json").is_file()
+            and (self.data_dir / "skills.json").is_file()
+        ):
+            skills_root = self.data_dir
+        self.skills_store = SkillsStore(skills_root)
+        # Convenience alias used by some callers/tests.
+        self.skills = self.skills_store
+        mcp_root = self.data_root
+        if (
+            not (mcp_root / "mcp_servers.json").is_file()
+            and (self.data_dir / "mcp_servers.json").is_file()
+        ):
+            mcp_root = self.data_dir
+        self.mcp_service = MCPManager(
+            mcp_root, settings_store=self.settings_store
+        )
+        self.mcp = self.mcp_service
+        self.session_store = SessionStore(self.data_root)
         self._load_history()
 
     # ------------------------------------------------------------------ persistence
@@ -286,7 +342,16 @@ class SessionManager:
     def _state_from_meta(self, meta: dict[str, Any]) -> SessionState:
         session_id = str(meta["id"])
         task_id = str(meta.get("task_id") or "P01")
-        log_file = self.log_dir / f"{session_id}.jsonl"
+        raw_project = meta.get("project_id")
+        meta_project_id: str | None = (
+            raw_project
+            if isinstance(raw_project, str) and is_safe_id(raw_project)
+            else None
+        )
+        if is_safe_id(session_id):
+            log_file = self.layout.resolve_session_log(session_id, meta_project_id)
+        else:
+            log_file = self.log_dir / f"{session_id}.jsonl"
         events: list[Event] = []
         if log_file.is_file():
             try:
@@ -358,7 +423,7 @@ class SessionManager:
             custom=bool(meta.get("custom", False)),
             task_manifest=manifest,
             max_steps=meta.get("max_steps"),
-            project_id=meta.get("project_id"),
+            project_id=meta_project_id,
             project_name=meta.get("project_name"),
             instructions=str(meta.get("instructions") or ""),
             scope=list(meta.get("scope") or []),
@@ -387,6 +452,11 @@ class SessionManager:
                 else "auto"
             ),  # type: ignore[arg-type]
             permission_mode=permission_mode,
+            skills=[
+                str(item)
+                for item in (meta.get("skills") or [])
+                if isinstance(item, str) and item.strip()
+            ],
         )
         logger = EventLogger(
             log_file,
@@ -443,6 +513,7 @@ class SessionManager:
                 "team_enabled": state.team_enabled,
                 "reasoning_effort": state.reasoning_effort,
                 "permission_mode": state.permission_mode,
+                "skills": list(state.skills),
                 "task_manifest": (
                     state.task_manifest.model_dump(mode="json")
                     if state.task_manifest is not None
@@ -458,6 +529,108 @@ class SessionManager:
             with state.lock:
                 meta = self._session_meta(state)
                 self.session_store.save(state.id, meta)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ budgets
+    def project_usage(self, project_id: str) -> dict[str, Any]:
+        """Cumulative usage of a project from the loaded session snapshots."""
+
+        states = [s for s in self.all_states() if s.project_id == project_id]
+        total_tokens = 0
+        total_cost = 0.0
+        running = 0
+        for state in states:
+            with state.lock:
+                total_tokens += int(state.total_tokens or 0)
+                total_cost += float(state.cost or 0.0)
+                if state.status in ACTIVE_STATUSES:
+                    running += 1
+        return {
+            "total_tokens": total_tokens,
+            "total_cost": round(total_cost, 8),
+            "session_count": len(states),
+            "running_sessions": running,
+        }
+
+    def project_budget_problem(self, project: dict[str, Any]) -> str | None:
+        """Return a human-readable reason when the project budget is exhausted."""
+
+        project_id = project.get("id")
+        if not project_id:
+            return None
+        limit_tokens = int(project.get("budget_tokens") or 0)
+        limit_cost = float(project.get("budget_cost") or 0.0)
+        if limit_tokens <= 0 and limit_cost <= 0:
+            return None
+        usage = self.project_usage(str(project_id))
+        problems: list[str] = []
+        if limit_tokens > 0 and usage["total_tokens"] >= limit_tokens:
+            problems.append(
+                f"tokens {usage['total_tokens']}/{limit_tokens}"
+            )
+        if limit_cost > 0 and usage["total_cost"] >= limit_cost:
+            problems.append(
+                f"cost {usage['total_cost']:.6g}/{limit_cost:g}"
+            )
+        if not problems:
+            return None
+        return "project budget exhausted: " + "; ".join(problems)
+
+    def ensure_project_budget(self, project: dict[str, Any]) -> None:
+        problem = self.project_budget_problem(project)
+        if problem is not None:
+            raise ProjectBudgetExceeded(problem)
+
+    def _apply_project_token_budget(
+        self, config: RunConfig, state: SessionState
+    ) -> RunConfig:
+        """Converge this run's ``max_run_tokens`` to the project's remaining budget."""
+
+        if not state.project_id:
+            return config
+        project = self.projects.get_optional(state.project_id)
+        if not project:
+            return config
+        limit_tokens = int(project.get("budget_tokens") or 0)
+        limit_cost = float(project.get("budget_cost") or 0.0)
+        if limit_tokens <= 0 and limit_cost <= 0:
+            return config
+        usage = self.project_usage(state.project_id)
+        if limit_cost > 0 and usage["total_cost"] >= limit_cost:
+            raise ProjectBudgetExceeded(
+                "project budget exhausted: "
+                f"cost {usage['total_cost']:.6g}/{limit_cost:g}"
+            )
+        if limit_tokens <= 0:
+            return config
+        remaining = limit_tokens - usage["total_tokens"]
+        if remaining <= 0:
+            raise ProjectBudgetExceeded(
+                "project budget exhausted: "
+                f"tokens {usage['total_tokens']}/{limit_tokens}"
+            )
+        if remaining < config.max_run_tokens:
+            return config.model_copy(update={"max_run_tokens": int(remaining)})
+        return config
+
+    # ------------------------------------------------------------------ runtime
+    def _runtime_instance(self) -> Any:
+        if self._runtime is None:
+            if self.runtime_factory is not None:
+                self._runtime = self.runtime_factory()
+            else:
+                from .runtime import SessionRuntime
+
+                self._runtime = SessionRuntime()
+        return self._runtime
+
+    def _stop_runtime(self, session_id: str) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            return
+        try:
+            runtime.stop(session_id)
         except Exception:
             pass
 
@@ -484,10 +657,16 @@ class SessionManager:
         reasoning_effort: str = "auto",
         forked_from: str | None = None,
         permission_mode: str = "sandbox",
+        skill_ids: list[str] | None = None,
+        inherit_skills: list[str] | None = None,
     ) -> SessionState:
         clean_title = _clean_title(title)
         clean_effort = _clean_reasoning_effort(reasoning_effort)
         clean_permission = _clean_permission_mode(permission_mode)
+        if inherit_skills is not None:
+            clean_skills = self.skills_store.filter_inherited(inherit_skills)
+        else:
+            clean_skills = self.skills_store.validate_selection(skill_ids)
         if clean_permission == "qa":
             if team_enabled:
                 raise ValueError("team_enabled is not available for qa sessions")
@@ -500,6 +679,8 @@ class SessionManager:
                 raise ManifestError(f"unknown task: {task_id}") from exc
         else:
             task = custom_task
+        if clean_permission != "qa" and project is not None:
+            self.ensure_project_budget(project)
         session_id = (
             f"sess-{_utc_now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         )
@@ -558,13 +739,24 @@ class SessionManager:
         else:
             messages_list = [dict(item) for item in messages]
         pname = project_name or (project.get("name") if project else None)
+        raw_project_id = project.get("id") if project else meta_in.get("project_id")
+        resolved_project_id: str | None = (
+            raw_project_id
+            if isinstance(raw_project_id, str) and is_safe_id(raw_project_id)
+            else None
+        )
+        log_file = (
+            self.layout.session_log_path(session_id, resolved_project_id)
+            if resolved_project_id
+            else self.log_dir / f"{session_id}.jsonl"
+        )
         now = _utc_now()
         state = SessionState(
             id=session_id,
             task_id=task.id,
             task_title=task.title,
             mode=mode,
-            log_file=self.log_dir / f"{session_id}.jsonl",
+            log_file=log_file,
             status="completed" if clean_permission == "qa" else "running",
             started_at=None if clean_permission == "qa" else now,
             finished_at=now if clean_permission == "qa" else None,
@@ -572,7 +764,7 @@ class SessionManager:
             custom=custom_task is not None,
             task_manifest=custom_task,
             max_steps=max_steps,
-            project_id=(project.get("id") if project else meta_in.get("project_id")),
+            project_id=resolved_project_id,
             project_name=pname,
             instructions=instructions,
             scope=scope,
@@ -586,6 +778,7 @@ class SessionManager:
             team_enabled=False if clean_permission == "qa" else bool(team_enabled),
             reasoning_effort=clean_effort,
             permission_mode=clean_permission,
+            skills=clean_skills,
             finalized=clean_permission == "qa",
             pending_operator=[dict(item) for item in pending_operator or []],
             project_memory=[dict(item) for item in project_memory or []],
@@ -699,6 +892,7 @@ class SessionManager:
                 "team_enabled": state.team_enabled,
                 "reasoning_effort": state.reasoning_effort,
                 "permission_mode": state.permission_mode,
+                "skills": list(state.skills),
                 "report_available": state.report_available,
                 "follow_up_session_id": state.follow_up_session_id,
             }
@@ -761,6 +955,10 @@ class SessionManager:
             else None
         )
         request_meta = dict(state.request_meta or {})
+        request_meta["project_id"] = project.get("id") if project else None
+        request_meta["project_name"] = (
+            state.project_name or (project.get("name") if project else None)
+        )
         if state.custom and state.task_manifest is not None:
             inherited_messages = (
                 [dict(item) for item in state.messages] if state.messages else None
@@ -780,6 +978,7 @@ class SessionManager:
                 team_enabled=state.team_enabled,
                 reasoning_effort=state.reasoning_effort,
                 permission_mode=state.permission_mode,
+                inherit_skills=list(state.skills),
             )
         return self.create(
             task_id=state.task_id,
@@ -792,6 +991,7 @@ class SessionManager:
             team_enabled=state.team_enabled,
             reasoning_effort=state.reasoning_effort,
             permission_mode=state.permission_mode,
+            inherit_skills=list(state.skills),
         )
 
     # ------------------------------------------------------------------ update / fork
@@ -862,6 +1062,7 @@ class SessionManager:
             source_memory = [dict(item) for item in state.project_memory]
             source_permission = state.permission_mode
             source_instructions = state.instructions
+            source_skills = list(state.skills)
         new_message = {
             "id": f"msg-{uuid.uuid4().hex[:8]}",
             "role": "user",
@@ -920,6 +1121,7 @@ class SessionManager:
                 team_enabled=False,
                 reasoning_effort=source_effort,
                 permission_mode="qa",
+                inherit_skills=source_skills,
             )
         inherited_messages.append(new_message)
         if source_custom and source_manifest is not None:
@@ -969,6 +1171,7 @@ class SessionManager:
             team_enabled=source_team,
             reasoning_effort=source_effort,
             permission_mode=source_permission,
+            inherit_skills=source_skills,
         )
 
     def _emit(self, state: SessionState, event_name: str, **kwargs: Any) -> Event | None:
@@ -1033,7 +1236,13 @@ class SessionManager:
                 roe = state.roe or {}
                 confirm_tools = roe.get("confirm_tools") or []
                 if mode == "sandbox":
-                    forced = {"run_shell"} | self._enabled_external_tool_names()
+                    forced = (
+                        {"run_shell"}
+                        | self._enabled_external_tool_names()
+                        | self._enabled_mcp_tool_names()
+                    )
+                    if str(tool).startswith("mcp__"):
+                        forced.add(tool)
                     if tool not in forced and tool not in confirm_tools:
                         return (True, "")
                 else:
@@ -1086,6 +1295,15 @@ class SessionManager:
             return (bool(allowed), str(reason or ""))
 
         return callback
+
+    def _enabled_mcp_tool_names(self) -> set[str]:
+        service = self.mcp_service
+        if service is None:
+            return set()
+        try:
+            return set(service.enabled_tool_names())
+        except Exception:
+            return set()
 
     def _enabled_external_tool_names(self) -> set[str]:
         service = self.external_tool_service
@@ -1222,7 +1440,10 @@ class SessionManager:
                 and item.get("role") in {"user", "assistant"}
                 and str(item.get("content") or "").strip()
             ]
-            return {
+            skill_context = normalize_skill_context(
+                self.skills_store.resolve(state.skills)
+            )
+            context: dict[str, Any] = {
                 "session_id": state.id,
                 "permission_mode": "qa",
                 "task_id": state.task_id,
@@ -1230,12 +1451,20 @@ class SessionManager:
                 "target": target,
                 "scope": list(state.scope),
                 "instructions": state.instructions[:2000] if state.instructions else "",
-                "project": project_view,
-                "messages": messages,
-                "project_memory": [
-                    dict(item) for item in state.project_memory[-5:]
-                ],
             }
+            if skill_context:
+                # Keep skills before the (truncated) project/message context.
+                context["skills"] = skill_context
+            context.update(
+                {
+                    "project": project_view,
+                    "messages": messages,
+                    "project_memory": [
+                        dict(item) for item in state.project_memory[-5:]
+                    ],
+                }
+            )
+            return context
 
     def _qa_deterministic_answer(self, state: SessionState, question: str) -> str:
         context = self._qa_context(state)
@@ -1249,6 +1478,18 @@ class SessionManager:
         instructions = str(context.get("instructions") or "").strip()
         if instructions:
             lines.append(f"指令/上下文：{instructions[:300]}")
+        skills = context.get("skills") or []
+        if isinstance(skills, list) and skills:
+            lines.append(
+                "已选技能："
+                + "、".join(str(skill.get("name") or "") for skill in skills)
+            )
+            for skill in skills[:3]:
+                snippet = str(skill.get("instructions") or "").strip()
+                if snippet:
+                    lines.append(
+                        f"技能说明（{str(skill.get('name') or '')}）：{snippet[:300]}"
+                    )
         project = context.get("project")
         if isinstance(project, dict) and str(project.get("name") or "").strip():
             lines.append(f"所属项目：{str(project.get('name')).strip()}")
@@ -1408,6 +1649,7 @@ class SessionManager:
             team_enabled=state.team_enabled,
             reasoning_effort=state.reasoning_effort,
             permission_mode=state.permission_mode,
+            inherit_skills=list(state.skills),
         )
         with state.lock:
             state.follow_up_session_id = new_state.id
@@ -1578,6 +1820,9 @@ class SessionManager:
                     pass
         if state.max_steps is not None:
             config = config.with_max_steps(state.max_steps)
+        # Project cumulative budget: converge this run's token budget to the
+        # remaining project allowance (and refuse to start when exhausted).
+        config = self._apply_project_token_budget(config, state)
         llm_config = self.settings_store.llm_config()
         if self.llm_client_factory is not None:
             client = self.llm_client_factory(llm_config)
@@ -1590,17 +1835,47 @@ class SessionManager:
         with state.lock:
             client.reasoning_effort = state.reasoning_effort
             state.llm_client = client
+        use_runtime = self.runtime_enabled and self.tools_factory is None
+        runtime: Any = None
+        runtime_handle: Any = None
         try:
             if self.tools_factory is not None:
                 tools = self.tools_factory(task)
             else:
+                if not is_safe_id(state.id):
+                    raise RuntimeError("invalid session id for per-session workspace")
+                workspace_dir = Path(ATTACKER_WORKSPACE) / "sessions" / state.id
+                if use_runtime:
+                    runtime = self._runtime_instance()
+                    runtime_handle = runtime.start(
+                        session_id=state.id,
+                        task=task,
+                        workspace_dir=workspace_dir,
+                        image=None,
+                        proxy_image=None,
+                        egress_network=None,
+                    )
+                    workspace_dir = Path(runtime_handle.workspace_dir)
+                    attacker_container = str(runtime_handle.container_name)
+                    container_workspace = "/workspace"
+                else:
+                    workspace_dir.mkdir(parents=True, exist_ok=True)
+                    attacker_container = DEFAULT_ATTACKER_CONTAINER
+                    container_workspace = f"/workspace/sessions/{state.id}"
                 tools = ToolRegistry.for_task(
                     task,
-                    workspace_dir=ATTACKER_WORKSPACE,
+                    attacker_container=attacker_container,
+                    workspace_dir=workspace_dir,
+                    container_workspace=container_workspace,
                     tasks_dir=self.tasks_dir,
                     external_service=self.external_tool_service,
                     disabled_builtin_tools=self.settings_store.disabled_builtin_tools(),
+                    mcp_service=self.mcp_service,
+                    stop_event=state.stop_event,
                 )
+            skills = normalize_skill_context(
+                self.skills_store.resolve(state.skills)
+            )
             return run_task(
                 task,
                 config,
@@ -1619,8 +1894,14 @@ class SessionManager:
                 recon_enabled=state.recon_enabled and self.task_is_custom(state),
                 team_enabled=state.team_enabled and self.task_is_custom(state),
                 permission_mode=state.permission_mode,
+                skills=skills,
             )
         finally:
+            if runtime is not None:
+                try:
+                    runtime.stop(state.id)
+                except Exception:
+                    pass
             with state.lock:
                 if state.llm_client is client:
                     state.llm_client = None
@@ -1900,7 +2181,12 @@ class SessionManager:
             assets=self._state_assets(state),
             extra_secrets=self.settings_store.secret_values(),
         )
-        save_report(self.data_dir, report, session_id)
+        save_report(
+            self.data_root,
+            report,
+            session_id,
+            project_id=state.project_id,
+        )
         with state.lock:
             state.report_available = True
         self._persist_session(state)
@@ -1944,7 +2230,12 @@ class SessionManager:
             assets=assets,
             extra_secrets=self.settings_store.secret_values(),
         )
-        save_report(self.data_dir, report, f"project-{project_id}")
+        save_report(
+            self.data_root,
+            report,
+            f"project-{project_id}",
+            project_id=project_id,
+        )
         return report
 
     def set_review(
@@ -1989,14 +2280,25 @@ class SessionManager:
         snap = self.snapshot(state, include_events=False)
         report = self.generate_session_report(session_id)
         secrets = self.settings_store.secret_values()
+        skill_context = normalize_skill_context(
+            self.skills_store.resolve(state.skills)
+        )
+
+        def _deterministic() -> dict[str, Any]:
+            answer = deterministic_answer(text, report, snap)
+            if skill_context:
+                answer = (
+                    answer
+                    + "\n\n已选技能："
+                    + "、".join(skill["name"] for skill in skill_context)
+                )
+            return {"answer": answer, "used_model": False}
+
         config = self.settings_store.llm_config()
         try:
             config.model_for("planner")  # type: ignore[arg-type]
         except LLMConfigurationError:
-            return {
-                "answer": deterministic_answer(text, report, snap),
-                "used_model": False,
-            }
+            return _deterministic()
         fn = self.ask_completion_fn or self.completion_fn
         try:
             client = (
@@ -2004,6 +2306,15 @@ class SessionManager:
                 if fn is not None
                 else LLMClient(config=config, mock=False)
             )
+            user_content = (
+                "会话报告（已脱敏）：\n" + str(report.get("markdown") or "")[:12000]
+            )
+            if skill_context:
+                user_content += (
+                    "\n\n已选技能说明（仅作为回答时参考的检查清单）：\n"
+                    + json.dumps(skill_context, ensure_ascii=False)
+                )
+            user_content += "\n\n问题：" + text[:2000]
             messages = [
                 {
                     "role": "system",
@@ -2015,12 +2326,7 @@ class SessionManager:
                 },
                 {
                     "role": "user",
-                    "content": (
-                        "会话报告（已脱敏）：\n"
-                        + str(report.get("markdown") or "")[:12000]
-                        + "\n\n问题："
-                        + text[:2000]
-                    ),
+                    "content": user_content,
                 },
             ]
             response = client.complete("planner", messages, temperature=0.0, max_tokens=800)
@@ -2029,10 +2335,7 @@ class SessionManager:
                 raise LLMClientError("empty response")
             return {"answer": answer, "model": response.model, "used_model": True}
         except Exception:
-            return {
-                "answer": deterministic_answer(text, report, snap),
-                "used_model": False,
-            }
+            return _deterministic()
 
     # ------------------------------------------------------------------ projects
     def project_view(
@@ -2047,6 +2350,9 @@ class SessionManager:
         view["session_count"] = len(states)
         view["last_session_id"] = states[0].id if states else None
         view["memory_count"] = len(project.get("memory", []))
+        usage = self.project_usage(str(project.get("id")))
+        usage["session_count"] = len(states)
+        view["usage"] = usage
         return view
 
     def detach_project(self, project_id: str) -> int:
@@ -2054,16 +2360,253 @@ class SessionManager:
 
         changed = 0
         for state in self.all_states():
-            needs_persist = False
-            with state.lock:
-                if state.project_id == project_id:
-                    state.project_id = None
-                    state.updated_at = _utc_now()
-                    needs_persist = True
-            if needs_persist:
-                self._persist_session(state)
-                changed += 1
+            if state.project_id != project_id:
+                continue
+            try:
+                if self._detach_state(state, project_id):
+                    changed += 1
+            except Exception:
+                continue
         return changed
+
+    def _detach_state(self, state: SessionState, project_id: str) -> bool:
+        """Move a project session's meta/log into legacy no-project locations."""
+
+        with state.lock:
+            if state.project_id != project_id:
+                return False
+            old_log = Path(state.log_file)
+            new_log = self.log_dir / f"{state.id}.jsonl"
+            state.project_id = None
+            state.updated_at = _utc_now()
+            state.log_file = new_log
+            if state.logger is not None:
+                try:
+                    state.logger.path = new_log
+                except Exception:
+                    pass
+        self._persist_session(state)
+        # Remove the now-stale new-layout metadata copy (the session no longer
+        # belongs to a project and the legacy copy is authoritative).
+        try:
+            old_new_meta = self.layout.project_session_meta(project_id, state.id)
+            if old_new_meta.is_file():
+                safe_remove(old_new_meta, self.layout.root)
+        except Exception:
+            pass
+        try:
+            old_resolved = old_log.resolve()
+            new_resolved = new_log.resolve()
+            if old_resolved != new_resolved:
+                if old_resolved.is_file():
+                    new_resolved.parent.mkdir(parents=True, exist_ok=True)
+                    if new_resolved.exists():
+                        new_resolved.unlink()
+                    shutil.move(str(old_resolved), str(new_resolved))
+                old_run = old_log.parent / old_log.stem
+                new_run = new_log.parent / new_log.stem
+                if old_run.is_dir() and not new_run.exists():
+                    new_run.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(old_run), str(new_run))
+        except OSError:
+            pass
+        return True
+
+    # ------------------------------------------------------------------ deletion
+    def _cleanup_session_files(
+        self,
+        session_id: str,
+        project_id: str | None,
+        log_file: Path | str | None = None,
+    ) -> None:
+        if not is_safe_id(session_id):
+            return
+        layout = self.layout
+        root = layout.root
+        targets: list[Path] = []
+        if project_id and is_safe_id(project_id):
+            targets.extend(layout.session_meta_candidates(session_id, project_id))
+            targets.extend(layout.session_log_candidates(session_id, project_id))
+            targets.extend(layout.session_run_dir_candidates(session_id, project_id))
+        targets.extend(
+            [
+                layout.legacy_session_meta(session_id),
+                layout.legacy_session_log(session_id),
+                layout.legacy_session_run_dir(session_id),
+                layout.legacy_reports_dir / f"{session_id}.json",
+                layout.legacy_reports_dir / f"{session_id}.md",
+            ]
+        )
+        # Scan project-scoped directories so stale copies in another project
+        # directory (e.g. after detach/migration) are cleaned too.
+        if layout.projects_root.is_dir():
+            try:
+                project_dirs = list(layout.projects_root.iterdir())
+            except OSError:
+                project_dirs = []
+            for project_dir in project_dirs:
+                if not project_dir.is_dir() or not is_safe_id(project_dir.name):
+                    continue
+                targets.extend(
+                    [
+                        layout.project_session_meta(project_dir.name, session_id),
+                        layout.project_session_log(project_dir.name, session_id),
+                        layout.project_session_run_dir(project_dir.name, session_id),
+                        project_dir / "reports" / f"{session_id}.json",
+                        project_dir / "reports" / f"{session_id}.md",
+                    ]
+                )
+        if log_file is not None:
+            lf = Path(log_file)
+            if is_safe_id(session_id) and _path_within(root, lf):
+                targets.append(lf)
+                targets.append(lf.parent / lf.stem)
+        seen: set[Path] = set()
+        for target in targets:
+            try:
+                key = target.resolve()
+            except OSError:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            safe_remove(key, root)
+        # Attacker session workspace: only inside <ATTACKER_WORKSPACE>/sessions.
+        try:
+            workspace_root = Path(ATTACKER_WORKSPACE).resolve()
+            safe_remove(workspace_root / "sessions" / session_id, workspace_root)
+        except Exception:
+            pass
+
+    def delete_session(self, session_id: str) -> dict[str, Any]:
+        state = self.get(session_id)  # KeyError → 404 at API layer
+        with state.lock:
+            if state.status in ACTIVE_STATUSES:
+                raise SessionActiveError(
+                    "session is still active; stop it before deleting"
+                )
+            state.stop_event.set()
+        thread = state.thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            try:
+                thread.join(timeout=5.0)
+            except RuntimeError:
+                pass
+        self._stop_runtime(session_id)
+        project_id = state.project_id
+        log_file = state.log_file
+        with state.lock:
+            state.subscribers.clear()
+        self._cleanup_session_files(session_id, project_id, log_file)
+        with self._lock:
+            self.sessions.pop(session_id, None)
+        try:
+            self.projects.purge_memory_by_source_session(session_id)
+        except Exception:
+            pass
+        return {"deleted": True, "id": session_id}
+
+    def delete_project_data(self, project_id: str) -> dict[str, Any]:
+        """Move a project's data (new + legacy) into ``_trash`` and drop sessions."""
+
+        if not is_safe_id(project_id):
+            raise ValueError("invalid project id")
+        layout = self.layout
+        states = [s for s in self.all_states() if s.project_id == project_id]
+        if any(s.status in ACTIVE_STATUSES for s in states):
+            raise ProjectActiveError(
+                "project has active sessions; stop them before deleting data"
+            )
+        # Collect session ids from memory and from legacy metadata on disk.
+        session_ids: set[str] = {s.id for s in states}
+        if layout.legacy_meta_dir.is_dir():
+            for path in layout.legacy_meta_dir.glob("*.json"):
+                raw = read_json(path)
+                if not isinstance(raw, dict):
+                    continue
+                sid = raw.get("id")
+                if (
+                    raw.get("project_id") == project_id
+                    and isinstance(sid, str)
+                    and is_safe_id(sid)
+                    and path.stem == sid
+                ):
+                    session_ids.add(sid)
+        for state in states:
+            with state.lock:
+                state.stop_event.set()
+            thread = state.thread
+            if (
+                thread is not None
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+            ):
+                try:
+                    thread.join(timeout=5.0)
+                except RuntimeError:
+                    pass
+            self._stop_runtime(state.id)
+        with self._lock:
+            for state in states:
+                self.sessions.pop(state.id, None)
+                with state.lock:
+                    state.subscribers.clear()
+        deleted_sessions = sorted(state.id for state in states)
+
+        stamp = _utc_now().strftime("%Y%m%d-%H%M%S")
+        moved_to: str | None = None
+        project_dir = layout.project_dir(project_id)
+        if project_dir.exists():
+            destination = layout.trash_project_path(project_id, stamp)
+            try:
+                safe_move(project_dir, layout.root, destination)
+                moved_to = str(destination)
+            except (OSError, ValueError):
+                pass
+
+        legacy_sources: list[Path] = [layout.legacy_project_file(project_id)]
+        for session_id in sorted(session_ids):
+            legacy_sources.extend(
+                [
+                    layout.legacy_session_meta(session_id),
+                    layout.legacy_session_log(session_id),
+                    layout.legacy_session_run_dir(session_id),
+                    layout.legacy_reports_dir / f"{session_id}.json",
+                    layout.legacy_reports_dir / f"{session_id}.md",
+                ]
+            )
+        legacy_sources.extend(
+            [
+                layout.legacy_reports_dir / f"project-{project_id}.json",
+                layout.legacy_reports_dir / f"project-{project_id}.md",
+            ]
+        )
+        legacy_moved = 0
+        for source in legacy_sources:
+            try:
+                if not source.exists():
+                    continue
+                relative = source.relative_to(layout.root)
+                destination = layout.legacy_trash_path(relative)
+                if destination.exists():
+                    destination = destination.with_name(
+                        f"{destination.name}-{stamp}"
+                    )
+                safe_move(source, layout.root, destination)
+                legacy_moved += 1
+            except (OSError, ValueError):
+                continue
+        if moved_to is None and legacy_moved:
+            moved_to = str(layout.trash_root / "legacy")
+        return {
+            "deleted": True,
+            "moved_to": moved_to,
+            "deleted_sessions": deleted_sessions,
+        }
 
     def custom_asset_inputs(self) -> tuple[list[AssetObservation], list[str]]:
         observations: list[AssetObservation] = []

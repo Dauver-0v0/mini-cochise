@@ -18,6 +18,7 @@ import {
   Field,
   Icon,
   Spinner,
+  TERMINAL_STATUSES,
   copyText,
   errorMessage,
   sessionTitle,
@@ -29,6 +30,8 @@ export interface SessionActionsMenuProps {
   onUpdated: (next: SessionRecord) => void;
   /** Called with the newly created session after a successful fork. */
   onForked: (next: SessionRecord) => void;
+  /** 0.6.2: called after the session was deleted on the backend. */
+  onDeleted?: (sessionId: string) => void;
   triggerClassName?: string;
 }
 
@@ -44,7 +47,7 @@ interface Notice {
 }
 
 const MENU_WIDTH = 232;
-const MENU_ESTIMATED_HEIGHT = 330;
+const MENU_ESTIMATED_HEIGHT = 430;
 
 function sessionUrl(session: SessionRecord): string {
   const path = session.project_id
@@ -57,6 +60,7 @@ export function SessionActionsMenu({
   session,
   onUpdated,
   onForked,
+  onDeleted,
   triggerClassName,
 }: SessionActionsMenuProps) {
   const [open, setOpen] = useState(false);
@@ -80,6 +84,11 @@ export function SessionActionsMenu({
   const [forkContent, setForkContent] = useState("");
   const [forkBusy, setForkBusy] = useState(false);
   const [forkError, setForkError] = useState("");
+
+  /* 0.6.2 delete dialog */
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
 
   const renameInputId = useId();
   const forkTitleId = useId();
@@ -273,6 +282,30 @@ export function SessionActionsMenu({
     setForkOpen(true);
   };
 
+  const openDelete = () => {
+    setOpen(false);
+    setDeleteError("");
+    setDeleteBusy(false);
+    setDeleteOpen(true);
+  };
+
+  const submitDelete = async () => {
+    if (deleteBusy) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    try {
+      await api.deleteSession(session.id);
+      setDeleteOpen(false);
+      onDeleted?.(session.id);
+      showNotice("ok", "已删除会话");
+    } catch (reason) {
+      // 409 (running session) surfaces the backend detail verbatim.
+      setDeleteError(errorMessage(reason, "删除会话失败"));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const submitFork = async () => {
     if (forkBusy) return;
     const content = forkContent.trim();
@@ -302,6 +335,7 @@ export function SessionActionsMenu({
   };
 
   const busy = busyAction !== "";
+  const sessionActive = !TERMINAL_STATUSES.has(session.status);
 
   return (
     <>
@@ -439,6 +473,27 @@ export function SessionActionsMenu({
                 <Icon name="archive" size={16} />
                 {session.archived ? "取消归档" : "归档"}
               </button>
+              <div className="session-menu__divider" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="session-menu__item session-menu__item--danger"
+                disabled={busy || sessionActive}
+                title={
+                  sessionActive
+                    ? "会话正在运行，请先停止后再删除"
+                    : "删除会话及其日志、报告与工作区"
+                }
+                onClick={openDelete}
+              >
+                <Icon name="trash" size={16} />
+                删除会话
+              </button>
+              {sessionActive ? (
+                <p className="session-menu__hint">
+                  会话正在运行，请先停止后再删除。
+                </p>
+              ) : null}
             </div>,
             document.body,
           )
@@ -570,6 +625,51 @@ export function SessionActionsMenu({
         {forkError ? (
           <p className="form-error" role="alert">
             {forkError}
+          </p>
+        ) : null}
+      </Modal>
+
+      <Modal
+        open={deleteOpen}
+        title="删除会话"
+        subtitle={displayTitle}
+        size="sm"
+        onClose={() => {
+          if (!deleteBusy) setDeleteOpen(false);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setDeleteOpen(false)}
+              disabled={deleteBusy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn--danger-solid"
+              onClick={() => void submitDelete()}
+              disabled={deleteBusy}
+              aria-busy={deleteBusy}
+            >
+              <Icon name={deleteBusy ? "refresh" : "trash"} size={18} />
+              {deleteBusy ? "正在删除…" : "确认删除会话"}
+            </button>
+          </>
+        }
+      >
+        <p>
+          确认删除会话 <strong>「{displayTitle}」</strong> 吗？
+        </p>
+        <p className="muted">
+          将永久删除该会话的消息、事件日志、运行目录（含知识库与压缩快照）、会话/项目报告文件与该会话的
+          workspace；项目记忆中来自该会话的条目也会被移除。此操作不可恢复。
+        </p>
+        {deleteError ? (
+          <p className="form-error" role="alert">
+            {deleteError}
           </p>
         ) : null}
       </Modal>

@@ -5707,3 +5707,235 @@ input[type="number"] {
   color: var(--muted);
   font-size: 0.7rem;
 }
+
+/* ------------------------------------------------------------------ */
+/* 0.6.2 additions: skills / MCP / budgets / migration / session delete */
+/* ------------------------------------------------------------------ */
+
+.choice-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.5rem;
+  margin-top: 0.4rem;
+}
+
+.choice-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  cursor: pointer;
+}
+
+.choice-item:hover {
+  border-color: var(--border-strong);
+}
+
+.choice-item.is-checked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.choice-item input {
+  flex: none;
+  margin-top: 0.2rem;
+}
+
+.choice-item__body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.choice-item__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.choice-item__title .pill {
+  padding: 0.02rem 0.45rem;
+  font-size: 0.7rem;
+}
+
+.choice-item__tags {
+  color: var(--text-dim);
+  font-size: 0.75rem;
+}
+
+.choice-item__desc {
+  color: var(--text-dim);
+  font-size: 0.82rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.job-item {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.job-item.is-active {
+  border-color: var(--border-strong);
+}
+
+.job-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+  width: 100%;
+  min-height: 44px;
+  padding: 0.65rem 0.8rem;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.job-row:hover {
+  background: var(--panel-3);
+}
+
+.job-row__repo {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.job-row__repo strong,
+.job-row__repo small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-row__repo small {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.job-row__stage {
+  font-size: 0.88rem;
+}
+
+.job-row__time {
+  font-size: 0.8rem;
+}
+
+.job-row__chevron {
+  display: inline-flex;
+  color: var(--muted);
+}
+
+.job-item.is-active .job-row__chevron {
+  transform: rotate(180deg);
+}
+
+.job-item .onboarding {
+  margin: 0 0.8rem 0.8rem;
+}
+
+.mcp-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.4rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mcp-tool-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.6rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.mcp-tool-list li span {
+  color: var(--text-dim);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
+.storage-migration {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.storage-migration h3 {
+  margin: 0;
+  font-size: 1.12rem;
+}
+
+.migration-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.2rem;
+  margin-top: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.migration-stats strong {
+  color: var(--text);
+}
+
+.migration-result {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.session-menu__item--danger {
+  color: var(--bad);
+}
+
+.session-menu__item--danger .icon {
+  color: var(--bad);
+}
+
+.session-menu__hint {
+  margin: 0.15rem 0.6rem 0.3rem;
+  color: var(--warn);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.pill--skill {
+  gap: 0.3rem;
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+}
+
+.project-usage {
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}

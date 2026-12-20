@@ -182,6 +182,16 @@ def test_storage_api_get_put_restore_and_env_override(tmp_path, monkeypatch):
             "config_path",
             "executable",
             "restart_required",
+            "layout",
+            "migration",
+        }
+        assert payload["layout"] == "project-scoped"
+        assert set(payload["migration"]) == {
+            "available",
+            "legacy_projects",
+            "legacy_sessions",
+            "legacy_logs",
+            "legacy_reports",
         }
         assert payload["data_dir"] == "logs"
         assert payload["resolved_path"] == str(tmp_path / "logs")

@@ -38,6 +38,7 @@ import {
   TERMINAL_STATUSES,
   errorMessage,
   formatDateTime,
+  formatTokens,
   sessionTitle,
   shortId,
   sortSessions,
@@ -94,6 +95,7 @@ export function ProjectWorkspace() {
   const [sseState, setSseState] = useState<SseState>("connecting");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [skillNames, setSkillNames] = useState<Record<string, string>>({});
 
   const chatRef = useRef<ChatPanelHandle>(null);
   const sessionRef = useRef<SessionRecord | null>(null);
@@ -452,6 +454,34 @@ export function ProjectWorkspace() {
     [navigateToSession],
   );
 
+  /* 0.6.2: deleting the current session returns to the project (or home). */
+  const handleSessionDeleted = useCallback(
+    (sessionId: string) => {
+      const pid = liveRef.current.projectId ?? project?.id ?? null;
+      setSessions((previous) => previous.filter((item) => item.id !== sessionId));
+      if (liveRef.current.sessionId === sessionId) {
+        setSession(null);
+        setEvents([]);
+        setApprovals([]);
+        setGraph(null);
+      }
+      if (pid) {
+        // Remove the row from the shared sidebar immediately; the route
+        // effect reloads the project and redirects to the next session.
+        setWorkspace({
+          projectId: pid,
+          project: liveRef.current.project ?? project ?? null,
+          sessions: sessionsRef.current.filter((item) => item.id !== sessionId),
+          activeSessionId: null,
+        });
+        navigate(`/projects/${pid}`, { replace: true });
+      } else {
+        navigate("/", { replace: true });
+      }
+    },
+    [navigate, project, setWorkspace],
+  );
+
   const applySessionUpdate = useCallback(
     (next: SessionRecord) => {
       setSession((previous) =>
@@ -578,7 +608,14 @@ export function ProjectWorkspace() {
   const handleProjectUpdated = useCallback(
     (updated: Project) => {
       setProject((previous) =>
-        previous ? { ...previous, ...updated, memory: previous.memory } : previous,
+        previous
+          ? {
+              ...previous,
+              ...updated,
+              memory: previous.memory,
+              usage: updated.usage ?? previous.usage,
+            }
+          : previous,
       );
       setWorkspace({
         projectId: updated.id,
@@ -612,6 +649,42 @@ export function ProjectWorkspace() {
   const permissionMode = session ? sessionPermissionMode(session) : null;
   const permissionMeta = permissionMode ? PERMISSION_MODE_META[permissionMode] : null;
   const qaSession = permissionMode === "qa";
+  const sessionSkillIds = useMemo(
+    () => (Array.isArray(session?.skills) ? session?.skills ?? [] : []),
+    [session?.skills],
+  );
+  const sessionSkillKey = sessionSkillIds.join(",");
+  const sessionSkills = sessionSkillIds.map((id) => ({
+    id,
+    name: skillNames[id] ?? id,
+  }));
+
+  /* 0.6.2: resolve selected skill ids to display names (best effort). */
+  useEffect(() => {
+    if (sessionSkillIds.length === 0) {
+      setSkillNames({});
+      return;
+    }
+    let cancelled = false;
+    api
+      .listSkills()
+      .then((response) => {
+        if (cancelled) return;
+        const map: Record<string, string> = {};
+        for (const skill of response.skills ?? []) {
+          map[skill.id] = skill.name;
+        }
+        setSkillNames(map);
+      })
+      .catch(() => {
+        /* Old backend without /api/skills: fall back to raw ids. */
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionSkillKey]);
+
   const sessionOptions = useMemo(() => {
     const sorted = sortSessions(sessions);
     if (!session) return sorted;
@@ -700,6 +773,16 @@ export function ProjectWorkspace() {
             {session?.parent_session_id ? (
               <span className="pill pill--accent">续跑会话</span>
             ) : null}
+            {sessionSkills.map((skill) => (
+              <span
+                key={skill.id}
+                className="pill pill--skill"
+                title={`已选技能：${skill.name} (${skill.id})`}
+              >
+                <Icon name="sparkles" size={14} />
+                {skill.name}
+              </span>
+            ))}
             {session?.title?.trim() ? (
               <span
                 className="pill ws-header__session-title"
@@ -737,6 +820,14 @@ export function ProjectWorkspace() {
             {session?.summary ? (
               <span className="meta-item ws-header__summary" title={session.summary}>
                 {session.summary}
+              </span>
+            ) : null}
+            {!session && project?.usage ? (
+              <span className="meta-item">
+                <Icon name="activity" size={16} />
+                累计 {formatTokens(project.usage.total_tokens)} Token · $
+                {Number(project.usage.total_cost ?? 0).toFixed(4)} ·{" "}
+                {project.usage.session_count} 会话
               </span>
             ) : null}
           </div>
@@ -782,6 +873,7 @@ export function ProjectWorkspace() {
               session={session}
               onUpdated={applySessionUpdate}
               onForked={handleSessionForked}
+              onDeleted={handleSessionDeleted}
               triggerClassName="ws-header__menu"
             />
           ) : null}
@@ -958,6 +1050,24 @@ export function ProjectWorkspace() {
                     <div className="project-brief__row">
                       <span>跨会话记忆</span>
                       <p>{project.memory.length} 条 · 新会话会自动带入</p>
+                    </div>
+                  ) : null}
+                  {project.usage ? (
+                    <div className="project-brief__row">
+                      <span>累计用量与预算</span>
+                      <p>
+                        已用 {formatTokens(project.usage.total_tokens)} Token · $
+                        {Number(project.usage.total_cost ?? 0).toFixed(4)} ·{" "}
+                        {project.usage.session_count} 个会话
+                        {typeof project.budget_tokens === "number" &&
+                        project.budget_tokens > 0
+                          ? ` · Token 上限 ${formatTokens(project.budget_tokens)}`
+                          : " · Token 不限"}
+                        {typeof project.budget_cost === "number" &&
+                        project.budget_cost > 0
+                          ? ` · 费用上限 $${project.budget_cost}`
+                          : " · 费用不限"}
+                      </p>
                     </div>
                   ) : null}
                   <button

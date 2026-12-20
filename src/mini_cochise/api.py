@@ -52,7 +52,7 @@ from .models import (
     TaskManifest,
     VerifierSpec,
 )
-from .projects import ProjectError
+from .projects import ProjectBudgetExceeded, ProjectError
 from .reporting import (
     build_final_message,
     build_memory_text,
@@ -62,7 +62,13 @@ from .reporting import (
     save_report,
 )
 from .run_config import RunConfig, RunConfigError
-from .sessions import SessionManager, SessionState
+from .sessions import (
+    ACTIVE_STATUSES,
+    ProjectActiveError,
+    SessionActiveError,
+    SessionManager,
+    SessionState,
+)
 from .session_store import SessionStore
 from .settings_store import (
     BUILTIN_TOOL_NAMES,
@@ -70,7 +76,10 @@ from .settings_store import (
     SettingsError,
     SettingsStore,
 )
+from .mcp_service import McpValidationError
+from .skills_store import SkillError, SkillSelectionError
 from . import storage_paths
+from . import migration
 from .tasks import TASKS_DIR, ManifestError, load_task, load_tasks
 from .tools import TOOL_NAMES, ToolRegistry, is_url_in_scope
 from .tools.registry import (
@@ -113,6 +122,7 @@ class CreateSessionRequest(BaseModel):
     title: str | None = None
     team_enabled: bool | None = None
     reasoning_effort: ReasoningEffort | None = None
+    skill_ids: list[str] | None = None
 
 
 class SessionUpdateRequest(BaseModel):
@@ -144,6 +154,13 @@ class StorageUpdateRequest(BaseModel):
     data_dir: str = ""
 
 
+class StorageMigrateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dry_run: bool = True
+    mode: Literal["copy", "move"] = "copy"
+
+
 class RoleAssignmentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -173,6 +190,8 @@ class ProjectCreateRequest(BaseModel):
     scope: list[str] | None = None
     instructions: str | None = None
     roe: dict[str, Any] | None = None
+    budget_tokens: int | None = None
+    budget_cost: float | None = None
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -184,6 +203,8 @@ class ProjectUpdateRequest(BaseModel):
     scope: list[str] | None = None
     instructions: str | None = None
     roe: dict[str, Any] | None = None
+    budget_tokens: int | None = None
+    budget_cost: float | None = None
 
 
 class MemoryCreateRequest(BaseModel):
@@ -252,6 +273,58 @@ class GitHubOnboardingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo_url: str
+
+
+class SkillCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str | None = None
+    instructions: str
+    tags: list[str] | None = None
+
+
+class SkillUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    description: str | None = None
+    instructions: str | None = None
+    tags: list[str] | None = None
+
+
+class SkillToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+
+
+class McpServerCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    command: str
+    args: list[str] | None = None
+    env: dict[str, str] | None = None
+    timeout_s: int | None = None
+    enabled: bool | None = None
+
+
+class McpServerUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    command: str | None = None
+    args: list[str] | None = None
+    env: dict[str, str] | None = None
+    timeout_s: int | None = None
+    enabled: bool | None = None
+
+
+class McpServerToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
 
 
 def _event_number(event_id: str | None) -> int:
@@ -325,6 +398,13 @@ def _log_files(manager: SessionManager | None = None) -> list[Path]:
         for path in sorted(manager.log_dir.glob("*.jsonl")):
             if path not in files:
                 files.append(path)
+    if manager is not None:
+        layout = getattr(manager, "layout", None)
+        projects_root = getattr(layout, "projects_root", None)
+        if projects_root is not None and projects_root.is_dir():
+            for path in sorted(projects_root.glob("*/sessions/*.jsonl")):
+                if path not in files:
+                    files.append(path)
     return sorted(files, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
@@ -1030,6 +1110,7 @@ def _custom_task_from_request(
     request: CreateSessionRequest,
     tool_service: GitHubToolService,
     disabled_builtin_tools: list[str] | tuple[str, ...] | set[str] | None = None,
+    mcp_service: Any = None,
 ) -> TaskManifest:
     if request.mode != "live":
         raise ValueError("custom target sessions require mode=live")
@@ -1063,10 +1144,20 @@ def _custom_task_from_request(
     enabled_external = {
         tool.name for tool in tool_service.enabled_tools() if tool.name
     }
+    enabled_mcp: set[str] = set()
+    if mcp_service is not None:
+        try:
+            enabled_mcp = {
+                str(spec.get("name") or "")
+                for spec in mcp_service.enabled_tool_specs()
+                if isinstance(spec, dict) and spec.get("name")
+            }
+        except Exception:
+            enabled_mcp = set()
     requested_tools = request.allowed_tools or list(available_builtins)
     allowed_tools: list[str] = []
     for tool in requested_tools:
-        if tool in builtins or tool in enabled_external:
+        if tool in builtins or tool in enabled_external or tool in enabled_mcp:
             if tool in disabled:
                 continue
             if tool not in allowed_tools:
@@ -1074,7 +1165,8 @@ def _custom_task_from_request(
     if not allowed_tools:
         raise ValueError(
             "allowed_tools must contain at least one enabled built-in tool "
-            "(run_shell, read_file, http_request) or an enabled external tool"
+            "(run_shell, read_file, http_request), an enabled external tool "
+            "or an enabled MCP tool"
         )
 
     instructions = (request.instructions or "").strip() or (
@@ -1336,6 +1428,7 @@ def create_app(
                     team_enabled=False,
                     reasoning_effort=payload.reasoning_effort or "auto",
                     permission_mode="qa",
+                    skill_ids=payload.skill_ids,
                 )
                 return mgr.snapshot(state, include_events=False)
             if target_url:
@@ -1350,6 +1443,7 @@ def create_app(
                     merged,
                     tool_svc,
                     disabled_builtin_tools=mgr.settings_store.disabled_builtin_tools(),
+                    mcp_service=mgr.mcp_service,
                 )
                 requested_recon = (
                     payload.recon
@@ -1388,6 +1482,7 @@ def create_app(
                     team_enabled=bool(payload.team_enabled),
                     reasoning_effort=payload.reasoning_effort or "auto",
                     permission_mode=permission_mode,
+                    skill_ids=payload.skill_ids,
                 )
             else:
                 request_meta = {
@@ -1411,9 +1506,14 @@ def create_app(
                     team_enabled=bool(payload.team_enabled),
                     reasoning_effort=payload.reasoning_effort or "auto",
                     permission_mode=permission_mode,
+                    skill_ids=payload.skill_ids,
                 )
+        except ProjectBudgetExceeded as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ManifestError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SkillSelectionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return mgr.snapshot(state, include_events=False)
@@ -1429,6 +1529,15 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
         return mgr.snapshot(state)
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session(session_id: str) -> dict[str, Any]:
+        try:
+            return mgr.delete_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except SessionActiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.patch("/api/sessions/{session_id}")
     def patch_session(
@@ -1451,6 +1560,8 @@ def create_app(
             state = mgr.fork(session_id, request.content, request.title)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
+        except ProjectBudgetExceeded as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ManifestError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1471,6 +1582,8 @@ def create_app(
             state = mgr.retry(session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
+        except ProjectBudgetExceeded as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ManifestError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1485,6 +1598,8 @@ def create_app(
             return mgr.message(session_id, request.content)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
+        except ProjectBudgetExceeded as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1645,18 +1760,145 @@ def create_app(
             for manifest in tool_svc.enabled_tools()
             if manifest.name
         ]
-        agent_tools = list(dict.fromkeys([*enabled_builtins, *enabled_plugins]))
+        mcp_servers = mgr.mcp_service.list_servers()
+        try:
+            enabled_mcp = list(mgr.mcp_service.enabled_tool_names())
+        except Exception:
+            enabled_mcp = []
+        agent_tools = list(
+            dict.fromkeys([*enabled_builtins, *enabled_plugins, *enabled_mcp])
+        )
         return {
             "tools": builtin,
             "external_tools": plugins,
             "planner_tools": tool_svc.planner_capabilities(),
-            "groups": {"builtin": builtin, "plugins": plugins},
-            "unsupported": [
-                {"id": "mcp", "label": "MCP 服务器", "reason": "0.6.1 尚未接入"},
-                {"id": "skill", "label": "技能", "reason": "0.6.1 尚未接入"},
-            ],
+            "groups": {
+                "builtin": builtin,
+                "plugins": plugins,
+                "mcp": mcp_servers,
+            },
+            "unsupported": [],
             "agent_tools": agent_tools,
         }
+
+    # ------------------------------------------------------------------ skills (0.6.2)
+    @app.get("/api/skills")
+    def list_skills() -> dict[str, Any]:
+        return {"skills": mgr.skills_store.list_skills()}
+
+    @app.post("/api/skills", status_code=201)
+    def create_skill(request: SkillCreateRequest) -> dict[str, Any]:
+        try:
+            return mgr.skills_store.create_skill(
+                name=request.name,
+                description=request.description or "",
+                instructions=request.instructions,
+                tags=request.tags,
+            )
+        except SkillError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/skills/{skill_id}")
+    def update_skill(skill_id: str, request: SkillUpdateRequest) -> dict[str, Any]:
+        changes = request.model_dump(exclude_unset=True)
+        try:
+            return mgr.skills_store.update_skill(
+                skill_id,
+                name=changes.get("name"),
+                description=changes.get("description"),
+                instructions=changes.get("instructions"),
+                tags=changes.get("tags"),
+                fields_set=set(changes.keys()),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="skill not found") from exc
+        except SkillError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/skills/{skill_id}")
+    def delete_skill(skill_id: str) -> dict[str, Any]:
+        try:
+            mgr.skills_store.delete_skill(skill_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="skill not found") from exc
+        except SkillError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"deleted": True}
+
+    @app.post("/api/skills/{skill_id}/toggle")
+    def toggle_skill(skill_id: str, request: SkillToggleRequest) -> dict[str, Any]:
+        try:
+            return mgr.skills_store.set_enabled(skill_id, request.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="skill not found") from exc
+        except SkillError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------ MCP servers (0.6.2)
+    @app.get("/api/mcp/servers")
+    def list_mcp_servers() -> dict[str, Any]:
+        return {"servers": mgr.mcp_service.list_servers()}
+
+    @app.post("/api/mcp/servers", status_code=201)
+    def create_mcp_server(request: McpServerCreateRequest) -> dict[str, Any]:
+        try:
+            return mgr.mcp_service.create_server(
+                name=request.name,
+                command=request.command,
+                args=request.args or [],
+                env=request.env or {},
+                timeout_s=request.timeout_s,
+                enabled=True if request.enabled is None else request.enabled,
+            )
+        except McpValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/mcp/servers/{server_id}")
+    def update_mcp_server(
+        server_id: str, request: McpServerUpdateRequest
+    ) -> dict[str, Any]:
+        changes = request.model_dump(exclude_unset=True)
+        kwargs: dict[str, Any] = {
+            "name": changes.get("name"),
+            "command": changes.get("command"),
+            "args": changes.get("args"),
+            "timeout_s": changes.get("timeout_s"),
+            "enabled": changes.get("enabled"),
+        }
+        if "env" in changes:
+            kwargs["env"] = changes["env"]
+        try:
+            return mgr.mcp_service.update_server(server_id, **kwargs)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="MCP server not found") from exc
+        except McpValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mcp/servers/{server_id}")
+    def delete_mcp_server(server_id: str) -> dict[str, Any]:
+        try:
+            mgr.mcp_service.delete_server(server_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="MCP server not found") from exc
+        return {"deleted": True}
+
+    @app.post("/api/mcp/servers/{server_id}/toggle")
+    def toggle_mcp_server(
+        server_id: str, request: McpServerToggleRequest
+    ) -> dict[str, Any]:
+        try:
+            return mgr.mcp_service.set_enabled(server_id, request.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="MCP server not found") from exc
+        except McpValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mcp/servers/{server_id}/refresh")
+    def refresh_mcp_server(server_id: str) -> dict[str, Any]:
+        try:
+            return mgr.mcp_service.refresh_server(server_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="MCP server not found") from exc
 
     @app.post("/api/tools/from-github", status_code=202)
     def add_tool_from_github(request: GitHubOnboardingRequest) -> dict[str, Any]:
@@ -1665,6 +1907,12 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"job_id": job.id, "status": job.status}
+
+    @app.get("/api/tools/onboarding")
+    def list_tool_onboarding_jobs() -> dict[str, Any]:
+        return {
+            "jobs": [job.model_dump(mode="json") for job in tool_svc.list_jobs()]
+        }
 
     @app.get("/api/tools/onboarding/{job_id}")
     def tool_onboarding(job_id: str) -> dict[str, Any]:
@@ -1795,7 +2043,36 @@ def create_app(
 
     @app.get("/api/storage")
     def get_storage() -> dict[str, Any]:
-        return storage_paths.storage_info()
+        info = storage_paths.storage_info()
+        info["migration"] = migration.migration_status(mgr.data_root)
+        return info
+
+    @app.post("/api/storage/migrate")
+    def migrate_storage(
+        request: StorageMigrateRequest | None = None,
+    ) -> dict[str, Any]:
+        payload = request or StorageMigrateRequest()
+        active = [
+            state.id
+            for state in mgr.all_states()
+            if state.status in ACTIVE_STATUSES
+        ]
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "cannot migrate while sessions are active: "
+                    + ", ".join(sorted(active)[:5])
+                ),
+            )
+        try:
+            return migration.migrate_data(
+                mgr.data_root,
+                dry_run=payload.dry_run,
+                mode=payload.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.put("/api/storage")
     def update_storage(request: StorageUpdateRequest) -> dict[str, Any]:
@@ -1875,6 +2152,16 @@ def create_app(
                 scope=request.scope,
                 instructions=request.instructions or "",
                 roe=roe_payload or None,
+                budget_tokens=(
+                    request.budget_tokens
+                    if request.budget_tokens is not None
+                    else 0
+                ),
+                budget_cost=(
+                    request.budget_cost
+                    if request.budget_cost is not None
+                    else 0.0
+                ),
             )
         except ProjectError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1900,12 +2187,17 @@ def create_app(
         return mgr.project_view(project)
 
     @app.delete("/api/projects/{project_id}")
-    def delete_project(project_id: str) -> dict[str, Any]:
+    def delete_project(project_id: str, delete_data: bool = False) -> dict[str, Any]:
         _project_or_404(project_id)
-        if not mgr.projects.delete(project_id):
-            raise HTTPException(status_code=404, detail="project not found")
-        mgr.detach_project(project_id)
-        return {"deleted": True}
+        if not delete_data:
+            if not mgr.projects.delete(project_id):
+                raise HTTPException(status_code=404, detail="project not found")
+            mgr.detach_project(project_id)
+            return {"deleted": True}
+        try:
+            return mgr.delete_project_data(project_id)
+        except ProjectActiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/projects/{project_id}/sessions")
     def project_sessions(project_id: str) -> dict[str, Any]:

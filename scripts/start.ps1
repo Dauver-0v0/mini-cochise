@@ -14,6 +14,9 @@ $envPath = Join-Path $projectRoot ".env"
 $dotenvLoaded = Import-DotEnv $envPath
 Repair-NoProxy
 $env:MINI_COCHISE_PORT = [string]$Port
+if (-not $env:MINI_COCHISE_PER_SESSION_RUNTIME) {
+    $env:MINI_COCHISE_PER_SESSION_RUNTIME = "1"
+}
 
 Write-Host ""
 Write-Host "Mini Cochise - S13 start" -ForegroundColor Cyan
@@ -58,6 +61,23 @@ if (-not $attackerRunning) {
         }
     } finally {
         Pop-Location
+    }
+}
+
+# Build the per-session egress proxy image on first use. The proxy enforces
+# that live session containers can only reach the authorised target/scope.
+$proxyImage = "mini-cochise-egress-proxy:local"
+& docker image inspect $proxyImage *> $null
+if ($LASTEXITCODE -ne 0) {
+    $proxyDir = Join-Path $projectRoot "lab\egress_proxy"
+    if (Test-Path -LiteralPath $proxyDir) {
+        Write-Host "[INFO] Building session egress proxy image..." -ForegroundColor DarkGray
+        & docker build -t $proxyImage $proxyDir | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[WARN] Could not build $proxyImage; isolated live sessions will fail until it is built." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "[WARN] lab\egress_proxy is missing; isolated live sessions will fail until it is built." -ForegroundColor Yellow
     }
 }
 

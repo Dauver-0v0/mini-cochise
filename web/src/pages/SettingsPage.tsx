@@ -7,6 +7,7 @@ import {
   type Settings,
   type SettingsPatch,
   type StorageInfo,
+  type StorageMigrateResult,
   type StorageSource,
   type ThemeName,
 } from "../api";
@@ -104,6 +105,26 @@ function storageSourceText(source?: StorageSource | string | null): string {
   if (source === "config") return "配置文件";
   if (source === "default") return "默认路径";
   return source || "—";
+}
+
+/** 0.6.2 migration results may be counts or lists; normalize both. */
+function migrationCount(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (Array.isArray(value)) return value.length;
+  if (value && typeof value === "object") return Object.keys(value).length;
+  return 0;
+}
+
+function migrationEntries(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    if (typeof item === "string") return item;
+    try {
+      return JSON.stringify(item);
+    } catch {
+      return String(item);
+    }
+  });
 }
 
 const THEMES: Array<{
@@ -220,6 +241,13 @@ export function SettingsPage() {
   const [storageConfirmOpen, setStorageConfirmOpen] = useState(false);
   const [storageAck, setStorageAck] = useState(false);
   const [storageCopied, setStorageCopied] = useState(false);
+  /* 0.6.2: project-scoped layout migration */
+  const [migrationBusy, setMigrationBusy] = useState<"" | "scan" | "migrate">("");
+  const [migrationError, setMigrationError] = useState("");
+  const [migrationResult, setMigrationResult] = useState<StorageMigrateResult | null>(
+    null,
+  );
+  const [migrationConfirmOpen, setMigrationConfirmOpen] = useState(false);
   const savedRef = useRef<Settings | null>(null);
   savedRef.current = settings;
 
@@ -343,6 +371,31 @@ export function SettingsPage() {
       window.setTimeout(() => setStorageCopied(false), 2000);
     } else {
       setStorageSaveError("复制失败，请手动选择路径复制。");
+    }
+  };
+
+  const runMigration = async (dryRun: boolean) => {
+    if (migrationBusy) return;
+    setMigrationBusy(dryRun ? "scan" : "migrate");
+    setMigrationError("");
+    setMigrationResult(null);
+    if (!dryRun) setMigrationConfirmOpen(false);
+    try {
+      const result = await api.migrateStorage({ dry_run: dryRun, mode: "copy" });
+      setMigrationResult(result);
+      if (!dryRun) {
+        try {
+          setStorage(await api.getStorage());
+        } catch {
+          /* keep the previous storage snapshot; result is already shown */
+        }
+      }
+    } catch (reason) {
+      setMigrationError(
+        errorMessage(reason, dryRun ? "扫描旧数据失败" : "迁移旧数据失败"),
+      );
+    } finally {
+      setMigrationBusy("");
     }
   };
 
@@ -605,6 +658,7 @@ export function SettingsPage() {
     : false;
   const storageTargetPreview =
     storageInput.trim() || storage?.default_path || "默认目录";
+  const migration = storage?.migration;
 
   return (
     <div className="page settings-page">
@@ -680,8 +734,8 @@ export function SettingsPage() {
             </h2>
             <p className="card__sub">
               项目、会话、报告、设置、资产数据库与供应商密钥的存放根目录。解析顺序：环境变量
-              MINI_COCHISE_DATA_DIR &gt; 配置文件 data_dir &gt; 默认 logs；相对路径相对项目根目录解析，修改后重启后端生效。所有项目共用该数据目录，0.6.1
-              不提供项目级存储目录。
+              MINI_COCHISE_DATA_DIR &gt; 配置文件 data_dir &gt; 默认 logs；相对路径相对项目根目录解析，修改后重启后端生效。所有项目共用该数据目录；0.6.2
+              起新建/写入采用项目级布局 <code>projects/&lt;project_id&gt;/</code>。
             </p>
           </div>
         </div>
@@ -697,7 +751,7 @@ export function SettingsPage() {
             <Feedback kind="info">
               <strong>切换目录不会自动迁移旧数据；</strong>
               项目、会话、资产库、供应商配置与密钥都在数据目录内（
-              <code>workspace/settings.json</code>、<code>workspace/secrets.json</code>
+              <code>&lt;data_dir&gt;/settings.json</code>、<code>&lt;data_dir&gt;/secrets.json</code>
               ）。保存新目录后，旧目录文件仍留在原路径，需要手动复制；新目录初始为空，需要重新配置模型供应商与密钥。
             </Feedback>
 
@@ -770,34 +824,47 @@ export function SettingsPage() {
             <details className="storage-structure">
               <summary>数据目录里有什么</summary>
               <p className="muted">
-                所有项目共用同一个数据目录（<code>workspace/projects/&lt;project_id&gt;.json</code>
-                ）；0.6.1 不提供项目级存储目录，也没有自动迁移/打开子目录按钮。
+                0.6.2 起新建/写入采用项目级布局：<code>projects/&lt;project_id&gt;/</code>{" "}
+                下存放项目配置、会话元数据/事件日志/运行目录与报告；全局文件仍在数据目录根下。0.6.1
+                的旧布局 <code>workspace/…</code> 与 <code>sessions/…</code>{" "}
+                仍可读取，可用下方「项目级存储 / 迁移」区扫描并复制到新布局。
               </p>
               <ul className="storage-structure__list">
                 <li>
+                  <code>projects/&lt;project_id&gt;/</code>
+                  <span>
+                    项目级目录：<code>project.json</code>、<code>sessions/&lt;sid&gt;.json|.jsonl</code>、
+                    <code>sessions/&lt;sid&gt;/</code>（KB / 压缩快照）、<code>reports/</code>
+                  </span>
+                </li>
+                <li>
                   <code>sessions/</code>
-                  <span>每个会话的 JSONL 事件、工具调用与审批记录</span>
+                  <span>0.6.1 旧布局：每个会话的 JSONL 事件、工具调用与审批记录（仍可读取）</span>
                 </li>
                 <li>
                   <code>workspace/projects/</code>
-                  <span>项目名称、目标、scope、RoE、跨会话记忆（所有项目共用）</span>
+                  <span>0.6.1 旧布局：项目配置与会话状态（仍可读取）</span>
                 </li>
                 <li>
-                  <code>workspace/sessions/</code>
-                  <span>会话状态、消息、审批、复核</span>
+                  <code>workspace/sessions/ · workspace/reports/</code>
+                  <span>0.6.1 旧布局：会话元数据与报告 JSON / Markdown（仍可读取）</span>
                 </li>
                 <li>
-                  <code>workspace/reports/</code>
-                  <span>报告 JSON / Markdown</span>
-                </li>
-                <li>
-                  <code>workspace/settings.json</code>
-                  <span>模型供应商、角色分配、预算、默认模式（含供应商 Base URL）</span>
+                  <code>_trash/</code>
+                  <span>清理项目数据时移入的回收目录</span>
                 </li>
                 <li className="is-sensitive">
-                  <code>workspace/secrets.json</code>
-                  <span>各供应商 API Key —— 勿分享或公开备份</span>
+                  <code>secrets.json</code>
+                  <span>各供应商 API Key 与 MCP 环境变量密钥 —— 勿分享或公开备份</span>
                   <span className="pill pill--bad">敏感</span>
+                </li>
+                <li>
+                  <code>settings.json</code>
+                  <span>模型供应商、角色分配、预算、默认模式（含供应商 Base URL）</span>
+                </li>
+                <li>
+                  <code>skills.json · mcp_servers.json</code>
+                  <span>技能定义与 MCP 服务器配置（环境变量值存于 secrets）</span>
                 </li>
                 <li>
                   <code>assets.sqlite3</code>
@@ -813,6 +880,166 @@ export function SettingsPage() {
                 </li>
               </ul>
             </details>
+
+            <div className="storage-migration" aria-labelledby="storage-migration-title">
+              <div className="section-head">
+                <div>
+                  <h3 id="storage-migration-title">项目级存储 / 迁移</h3>
+                  <p className="card__sub">
+                    0.6.2 起项目、会话、日志与报告按项目写入{" "}
+                    <code>projects/&lt;project_id&gt;/</code>；旧布局中能归属到已知项目/会话的文件可在这里扫描并复制迁移，无法归属的文件会被跳过。
+                  </p>
+                </div>
+              </div>
+
+              <div className="storage-state-grid">
+                <div className="storage-state">
+                  <span className="storage-state__label">当前存储布局（layout）</span>
+                  <code className="storage-state__path">
+                    {storage.layout || "—"}
+                  </code>
+                  <div className="storage-state__meta">
+                    <span
+                      className={`pill ${
+                        storage.layout === "project-scoped" ? "pill--ok" : "pill--warn"
+                      }`}
+                    >
+                      {storage.layout === "project-scoped"
+                        ? "项目级布局"
+                        : storage.layout
+                          ? storage.layout
+                          : "旧版后端未返回"}
+                    </span>
+                  </div>
+                </div>
+                <div className="storage-state">
+                  <span className="storage-state__label">旧数据统计（migration）</span>
+                  {migration ? (
+                    <>
+                      <div className="storage-state__meta">
+                        <span
+                          className={`pill ${
+                            migration.available ? "pill--warn" : "pill--ok"
+                          }`}
+                        >
+                          {migration.available
+                            ? "存在可迁移旧数据"
+                            : "没有待迁移旧数据"}
+                        </span>
+                        <span className="muted">available: {String(migration.available)}</span>
+                      </div>
+                      <div className="migration-stats">
+                        <span>
+                          旧项目 <strong>{migration.legacy_projects ?? 0}</strong>
+                        </span>
+                        <span>
+                          旧会话 <strong>{migration.legacy_sessions ?? 0}</strong>
+                        </span>
+                        <span>
+                          旧日志 <strong>{migration.legacy_logs ?? 0}</strong>
+                        </span>
+                        <span>
+                          旧报告 <strong>{migration.legacy_reports ?? 0}</strong>
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="muted">
+                      当前后端未返回 migration 信息（0.6.1 或更早版本）；迁移按钮仍会调用新接口。
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="modal-inline-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void runMigration(true)}
+                  disabled={migrationBusy !== ""}
+                  aria-busy={migrationBusy === "scan"}
+                >
+                  <Icon name={migrationBusy === "scan" ? "refresh" : "search"} size={18} />
+                  {migrationBusy === "scan" ? "正在扫描…" : "扫描旧数据"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => {
+                    setMigrationError("");
+                    setMigrationConfirmOpen(true);
+                  }}
+                  disabled={migrationBusy !== ""}
+                  aria-busy={migrationBusy === "migrate"}
+                >
+                  <Icon name="download" size={18} />
+                  迁移旧数据（复制）
+                </button>
+                <span className="muted">
+                  「扫描旧数据」只统计不写入；「迁移旧数据（复制）」复制后需重启后端生效，旧文件保留。
+                </span>
+              </div>
+
+              {migrationError ? <Feedback kind="error">{migrationError}</Feedback> : null}
+
+              {migrationResult ? (
+                <div className="migration-result" role="status" aria-live="polite">
+                  <Feedback kind="ok">
+                    <strong>
+                      {migrationResult.dry_run
+                        ? "扫描完成（未写入任何文件）"
+                        : "迁移完成（复制模式）"}
+                    </strong>
+                    {migrationResult.message ? ` · ${migrationResult.message}` : ""}
+                    {!migrationResult.dry_run
+                      ? " · 迁移后需重启后端生效；旧文件仍保留在原位置。"
+                      : ""}
+                  </Feedback>
+                  <div className="info-grid info-grid--four">
+                    <div>
+                      <span>copied（{migrationResult.dry_run ? "将复制" : "已复制"}）</span>
+                      <strong>{migrationCount(migrationResult.copied)}</strong>
+                    </div>
+                    <div>
+                      <span>skipped（跳过）</span>
+                      <strong>{migrationCount(migrationResult.skipped)}</strong>
+                    </div>
+                    <div>
+                      <span>conflicts（冲突，不覆盖）</span>
+                      <strong>{migrationCount(migrationResult.conflicts)}</strong>
+                    </div>
+                    <div>
+                      <span>errors（错误）</span>
+                      <strong>{migrationCount(migrationResult.errors)}</strong>
+                    </div>
+                  </div>
+                  <p className="field__hint">
+                    模式：{migrationResult.mode} · 扫描文件：{migrationResult.scanned ?? "—"} · 需重启：
+                    {migrationResult.restart_required === false ? "否" : "是"}
+                  </p>
+                  {(["conflicts", "errors", "skipped"] as const).map((key) => {
+                    const entries = migrationEntries(migrationResult[key]);
+                    if (entries.length === 0) return null;
+                    const label =
+                      key === "conflicts" ? "冲突明细" : key === "errors" ? "错误明细" : "跳过明细";
+                    return (
+                      <details className="edge-list" key={key}>
+                        <summary>
+                          {label}（{entries.length}）
+                        </summary>
+                        <ul>
+                          {entries.slice(0, 100).map((entry, index) => (
+                            <li key={`${key}-${index}`}>
+                              <code>{entry}</code>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
 
             <div className="field">
               <label className="field__label" htmlFor="storage-data-dir">
@@ -1433,6 +1660,61 @@ export function SettingsPage() {
             </p>
           ) : null}
         </div>
+      </Modal>
+
+      <Modal
+        open={migrationConfirmOpen}
+        title="迁移旧数据（复制）"
+        size="sm"
+        onClose={() => {
+          if (migrationBusy !== "migrate") setMigrationConfirmOpen(false);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setMigrationConfirmOpen(false)}
+              disabled={migrationBusy === "migrate"}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => void runMigration(false)}
+              disabled={migrationBusy === "migrate"}
+              aria-busy={migrationBusy === "migrate"}
+            >
+              <Icon name={migrationBusy === "migrate" ? "refresh" : "download"} size={18} />
+              {migrationBusy === "migrate" ? "正在迁移…" : "确认迁移（复制）"}
+            </button>
+          </>
+        }
+      >
+        <p>
+          将把旧布局（<code>workspace/…</code>、<code>sessions/…</code>）中能归属到已知项目 / 会话的文件
+          <strong>复制</strong>到项目级目录 <code>projects/&lt;project_id&gt;/</code>。
+        </p>
+        <Feedback kind="info">
+          <ul className="storage-confirm__list">
+            <li>
+              <strong>迁移后需重启后端：</strong>响应返回 restart_required；旧布局在重启前仍可读取。
+            </li>
+            <li>
+              <strong>旧文件保留：</strong>复制模式不会删除源文件，原文仍留在旧路径。
+            </li>
+            <li>目标已存在且内容不同会记为冲突，不会覆盖；内容相同则跳过。</li>
+            <li>
+              无法归属到已知项目 / 会话的文件会被跳过；有运行中会话时后端会拒绝迁移（409），请先停止运行中的会话。
+            </li>
+          </ul>
+        </Feedback>
+        {migrationError ? (
+          <p className="form-error" role="alert">
+            {migrationError}
+          </p>
+        ) : null}
       </Modal>
 
       <ProviderFormModal

@@ -152,6 +152,47 @@ export function AppShell() {
     [openSession],
   );
 
+  /* 0.6.2: drop a deleted session from the sidebar and leave its route. */
+  const handleSessionDeleted = useCallback(
+    (sessionId: string) => {
+      const current = workspaceRef.current;
+      const nextSessions = current.sessions.filter((item) => item.id !== sessionId);
+      const projectId =
+        current.projectId ?? current.project?.id ?? lastProjectId ?? null;
+      const encoded = encodeURIComponent(sessionId);
+      const onDeletedRoute =
+        location.pathname.includes(`/sessions/${sessionId}`) ||
+        location.pathname.includes(`/sessions/${encoded}`);
+      setWorkspace({
+        ...current,
+        sessions: nextSessions,
+        activeSessionId:
+          current.activeSessionId === sessionId
+            ? null
+            : current.activeSessionId,
+      });
+      if (current.activeSessionId === sessionId) {
+        rememberContext(projectId, null);
+      }
+      if (onDeletedRoute) {
+        if (projectId) {
+          rememberContext(projectId, null);
+          navigate(`/projects/${projectId}`, { replace: true });
+        } else {
+          rememberContext(null, null);
+          navigate("/", { replace: true });
+        }
+      }
+    },
+    [
+      lastProjectId,
+      location.pathname,
+      navigate,
+      rememberContext,
+      setWorkspace,
+    ],
+  );
+
   const handleSessionUpdated = useCallback(
     (next: SessionRecord) => {
       const current = workspaceRef.current;
@@ -220,6 +261,7 @@ export function AppShell() {
           session={session}
           onUpdated={handleSessionUpdated}
           onForked={handleSessionForked}
+          onDeleted={handleSessionDeleted}
           triggerClassName="session-row__menu"
         />
       </li>
@@ -288,7 +330,7 @@ export function AppShell() {
             </span>
             <span className="brand__text">
               <strong>MINI COCHISE</strong>
-              <small>Agent Console · 0.6.1</small>
+              <small>Agent Console · 0.6.2</small>
             </span>
           </Link>
         </div>

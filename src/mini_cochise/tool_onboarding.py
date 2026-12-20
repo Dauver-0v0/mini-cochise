@@ -667,7 +667,36 @@ class GitHubToolService:
         self._jobs: dict[str, OnboardingJob] = {}
         self._tools: dict[str, ToolManifest] = {}
         self._load_registry()
+        self._load_jobs()
         self._seed_metadata_cache()
+
+    def _load_jobs(self) -> None:
+        """Load persisted onboarding jobs; stale queued/running jobs fail."""
+
+        try:
+            paths = sorted(self.jobs_dir.glob("*.json"))
+        except OSError:
+            return
+        for path in paths:
+            try:
+                job = OnboardingJob.model_validate_json(
+                    path.read_text(encoding="utf-8")
+                )
+            except Exception:
+                continue
+            if job.status in {"queued", "running"}:
+                job.status = "failed"
+                job.stage = "failed"
+                job.error = "backend restarted; retry onboarding"
+                if not job.finished_at:
+                    job.finished_at = datetime.now(timezone.utc).isoformat()
+                self._jobs[job.id] = job
+                try:
+                    self._save_job(job)
+                except OSError:
+                    pass
+            else:
+                self._jobs[job.id] = job
 
     def _load_registry(self) -> None:
         if not self.registry_path.is_file():
@@ -829,8 +858,32 @@ class GitHubToolService:
             self._jobs[job_id] = job
         return job
 
+    def list_jobs(self, limit: int = 50) -> list[OnboardingJob]:
+        """Recent onboarding jobs, newest ``started_at`` first."""
+
+        with self._lock:
+            jobs = list(self._jobs.values())
+        jobs.sort(
+            key=lambda item: (str(item.started_at or ""), str(item.id or "")),
+            reverse=True,
+        )
+        try:
+            effective = int(limit)
+        except (TypeError, ValueError):
+            effective = 50
+        if effective <= 0:
+            return []
+        return jobs[:effective]
+
     def start_onboarding(self, repo_url: str) -> OnboardingJob:
         normalized, owner, repo = parse_github_url(repo_url)
+        with self._lock:
+            for existing in self._jobs.values():
+                if (
+                    existing.repo_url == normalized
+                    and existing.status in {"queued", "running"}
+                ):
+                    return existing
         job = OnboardingJob(
             id=f"job-{uuid.uuid4().hex[:12]}",
             repo_url=normalized,

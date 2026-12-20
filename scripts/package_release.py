@@ -77,6 +77,10 @@ def build_release(version: str, output_dir: Path, *, skip_build: bool = False) -
             ROOT / "lab" / "attacker" / "Dockerfile",
             stage / "lab" / "attacker" / "Dockerfile",
         )
+        _copy_tree(
+            ROOT / "lab" / "egress_proxy",
+            stage / "lab" / "egress_proxy",
+        )
         workspace = stage / "lab" / "attacker" / "workspace"
         workspace.mkdir(parents=True, exist_ok=True)
         _copy_file(

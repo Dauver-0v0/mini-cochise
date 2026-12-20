@@ -1,6 +1,6 @@
 /**
- * Mini Cochise 0.6.1 API client + shared types.
- * Field names follow docs/0.6.1-api-contract.md (0.6.0 / 0.5.0 compatible).
+ * Mini Cochise 0.6.2 API client + shared types.
+ * Field names follow docs/0.6.2-api-contract.md (0.6.1 / 0.6.0 / 0.5.0 compatible).
  */
 
 export type SessionMode = "mock" | "live";
@@ -56,6 +56,18 @@ export interface Project {
   session_count: number;
   last_session_id: string | null;
   memory_count: number;
+  /* 0.6.2 additions (older backends omit them) */
+  budget_tokens?: number;
+  budget_cost?: number;
+  usage?: ProjectUsage;
+}
+
+/** 0.6.2: cumulative usage across all sessions of a project. */
+export interface ProjectUsage {
+  total_tokens: number;
+  total_cost: number;
+  session_count: number;
+  running_sessions?: number;
 }
 
 export interface ProjectDetail extends Project {
@@ -69,6 +81,8 @@ export interface ProjectCreateInput {
   scope?: string[];
   instructions?: string;
   roe?: RoePolicy;
+  budget_tokens?: number;
+  budget_cost?: number;
 }
 
 export interface ProjectUpdateInput {
@@ -78,6 +92,8 @@ export interface ProjectUpdateInput {
   scope?: string[];
   instructions?: string;
   roe?: RoePolicy;
+  budget_tokens?: number;
+  budget_cost?: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -175,6 +191,8 @@ export interface SessionRecord {
   /* 0.6.1 additions */
   permission_mode?: PermissionMode;
   roe?: RoePolicy;
+  /* 0.6.2 additions */
+  skills?: string[];
 }
 
 export interface SessionCreateInput {
@@ -191,6 +209,8 @@ export interface SessionCreateInput {
   reasoning_effort?: ReasoningEffort;
   /** 0.6.1: defaults to "sandbox" on the backend when omitted. */
   permission_mode?: PermissionMode;
+  /** 0.6.2: selected skill ids (enabled skills only). */
+  skill_ids?: string[];
 }
 
 export interface SessionPatch {
@@ -384,6 +404,40 @@ export interface StorageInfo {
   pending_data_dir?: string;
   pending_resolved_path?: string;
   pending_source?: StorageSource;
+  /* 0.6.2 project-scoped layout + legacy migration info */
+  layout?: string;
+  migration?: StorageMigrationInfo;
+}
+
+/** 0.6.2: `GET /api/storage` migration summary. */
+export interface StorageMigrationInfo {
+  available: boolean;
+  legacy_projects: number;
+  legacy_sessions: number;
+  legacy_logs: number;
+  legacy_reports: number;
+}
+
+export interface StorageMigrateInput {
+  dry_run?: boolean;
+  mode?: "copy" | "move";
+}
+
+/**
+ * 0.6.2: `POST /api/storage/migrate` result. The backend may report the
+ * per-category results either as counts or as lists (paths/entries); the UI
+ * normalizes both shapes.
+ */
+export interface StorageMigrateResult {
+  dry_run: boolean;
+  mode: "copy" | "move" | string;
+  copied: number | string[] | Array<Record<string, unknown>>;
+  skipped: number | string[] | Array<Record<string, unknown>>;
+  conflicts: number | string[] | Array<Record<string, unknown>>;
+  errors: number | string[] | Array<Record<string, unknown>>;
+  scanned?: number;
+  restart_required?: boolean;
+  message?: string;
 }
 
 export interface StorageUpdateResult {
@@ -474,6 +528,61 @@ export interface UnsupportedToolCategory {
 
 export type AgentToolItem = string | Record<string, unknown>;
 
+export interface McpToolInfo {
+  name: string;
+  description?: string;
+  input_schema?: Record<string, unknown> | null;
+}
+
+/** 0.6.2: public view of a stdio MCP server (`GET /api/mcp/servers`). */
+export interface McpServer {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env_keys: string[];
+  enabled: boolean;
+  timeout_s: number;
+  status: "ready" | "failed" | "unknown" | string;
+  last_error: string;
+  tools: McpToolInfo[];
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+/**
+ * 0.6.2: `POST /api/mcp/servers` / `PUT /api/mcp/servers/{id}` payload.
+ * On update, omit `env` to keep the stored values; pass `{}` to clear them.
+ */
+export interface McpServerInput {
+  name?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  timeout_s?: number;
+  enabled?: boolean;
+}
+
+/** 0.6.2: skill record (`GET /api/skills`). */
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  tags: string[];
+  enabled: boolean;
+  builtin: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SkillInput {
+  name?: string;
+  description?: string;
+  instructions?: string;
+  tags?: string[];
+}
+
 export interface ToolsResponse {
   tools: ToolInfo[];
   external_tools?: ExternalTool[];
@@ -481,6 +590,8 @@ export interface ToolsResponse {
   groups?: {
     builtin?: ToolInfo[];
     plugins?: ExternalTool[];
+    /** 0.6.2: MCP server public views. */
+    mcp?: McpServer[];
   };
   unsupported?: UnsupportedToolCategory[];
   agent_tools?: AgentToolItem[];
@@ -669,10 +780,15 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(patch),
     }),
-  deleteProject: (projectId: string) =>
-    request<{ deleted: boolean }>(`/api/projects/${enc(projectId)}`, {
-      method: "DELETE",
-    }),
+  deleteProject: (projectId: string, deleteData = false) =>
+    request<{
+      deleted: boolean;
+      moved_to?: string;
+      deleted_sessions?: string[];
+    }>(
+      `/api/projects/${enc(projectId)}${deleteData ? "?delete_data=true" : ""}`,
+      { method: "DELETE" },
+    ),
   listProjectSessions: (projectId: string) =>
     request<{ sessions: SessionRecord[] }>(
       `/api/projects/${enc(projectId)}/sessions`,
@@ -712,6 +828,11 @@ export const api = {
     }),
   getSession: (sessionId: string) =>
     request<SessionRecord>(`/api/sessions/${enc(sessionId)}`),
+  deleteSession: (sessionId: string) =>
+    request<{ deleted: boolean; id?: string }>(
+      `/api/sessions/${enc(sessionId)}`,
+      { method: "DELETE" },
+    ),
   listSessions: (projectId?: string) =>
     request<{ sessions: SessionRecord[] }>(
       `/api/sessions${
@@ -798,6 +919,63 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ data_dir: dataDir }),
     }),
+  migrateStorage: (options: StorageMigrateInput = {}) =>
+    request<StorageMigrateResult>("/api/storage/migrate", {
+      method: "POST",
+      body: JSON.stringify({
+        dry_run: options.dry_run ?? true,
+        mode: options.mode ?? "copy",
+      }),
+    }),
+
+  /* ---------------- skills (0.6.2) ---------------- */
+  listSkills: () => request<{ skills: Skill[] }>("/api/skills"),
+  createSkill: (input: SkillInput) =>
+    request<Skill>("/api/skills", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateSkill: (skillId: string, patch: SkillInput) =>
+    request<Skill>(`/api/skills/${enc(skillId)}`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  deleteSkill: (skillId: string) =>
+    request<{ deleted: boolean }>(`/api/skills/${enc(skillId)}`, {
+      method: "DELETE",
+    }),
+  toggleSkill: (skillId: string, enabled: boolean) =>
+    request<Skill>(`/api/skills/${enc(skillId)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  /* ---------------- MCP servers (0.6.2) ---------------- */
+  listMcpServers: () =>
+    request<{ servers: McpServer[] }>("/api/mcp/servers"),
+  createMcpServer: (input: McpServerInput) =>
+    request<McpServer>("/api/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateMcpServer: (serverId: string, patch: McpServerInput) =>
+    request<McpServer>(`/api/mcp/servers/${enc(serverId)}`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  deleteMcpServer: (serverId: string) =>
+    request<{ deleted: boolean }>(`/api/mcp/servers/${enc(serverId)}`, {
+      method: "DELETE",
+    }),
+  toggleMcpServer: (serverId: string, enabled: boolean) =>
+    request<McpServer>(`/api/mcp/servers/${enc(serverId)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  refreshMcpServer: (serverId: string) =>
+    request<McpServer>(`/api/mcp/servers/${enc(serverId)}/refresh`, {
+      method: "POST",
+    }),
 
   /* ---------------- tools ---------------- */
   getTools: () => request<{ tools: ToolInfo[] }>("/api/tools"),
@@ -810,6 +988,8 @@ export const api = {
     }),
   getOnboarding: (jobId: string) =>
     request<OnboardingJob>(`/api/tools/onboarding/${enc(jobId)}`),
+  listOnboardingJobs: () =>
+    request<{ jobs: OnboardingJob[] }>("/api/tools/onboarding"),
   retryToolOnboarding: (jobId: string) =>
     request<{ job_id: string; status: string }>(
       `/api/tools/onboarding/${enc(jobId)}/retry`,

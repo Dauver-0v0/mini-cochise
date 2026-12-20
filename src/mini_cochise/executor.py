@@ -22,6 +22,7 @@ from .llm_client import (
 )
 from .logger import EventLogger
 from .models import ExecutionResult, PlannerTaskSpec, TaskManifest, ToolCall, ToolResult
+from .skills_store import normalize_skill_context
 from .tools import ToolRegistry
 
 DEFAULT_EXECUTOR_PROMPT_PATH = (
@@ -158,6 +159,7 @@ class Executor:
         prompt_path: Path | str | None = None,
         stop_event: ThreadEvent | None = None,
         confirmation_callback: Callable[[str, dict[str, Any], str], Any] | None = None,
+        skills: list[dict[str, Any]] | None = None,
     ) -> None:
         self.client = client
         self.tools = tools
@@ -165,6 +167,7 @@ class Executor:
         self.kb = kb
         self.logger = logger
         self.budget = budget
+        self.skills = list(skills or [])
         if prompt_path is None:
             prompt_path = (
                 CUSTOM_EXECUTOR_PROMPT_PATH
@@ -235,6 +238,9 @@ class Executor:
             ]
         if external_tools:
             context["external_tools"] = external_tools
+        skill_context = normalize_skill_context(getattr(self, "skills", None))
+        if skill_context:
+            context["skills"] = skill_context
         return [
             {"role": "system", "content": self.system_prompt},
             {
@@ -386,11 +392,17 @@ class Executor:
                 confidence=0.7,
             )
         else:
+            raw_arguments = call.args.get("arguments")
+            arg_count = (
+                len(raw_arguments)
+                if isinstance(raw_arguments, (list, dict, str))
+                else 0
+            )
             self.kb.add_fact(
                 type="tool_run",
                 value={
                     "tool": call.tool,
-                    "argument_count": len(call.args.get("arguments") or []),
+                    "argument_count": arg_count,
                     "exit_code": output.get("exit_code"),
                 },
                 evidence_event=evidence_event,

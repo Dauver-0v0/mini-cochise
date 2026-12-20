@@ -1,13 +1,16 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import {
   api,
+  type McpServer,
   type PermissionMode,
   type ReasoningEffort,
   type SessionRecord,
+  type Skill,
 } from "../api";
 import {
   DEFAULT_PERMISSION_MODE,
   PERMISSION_MODE_META,
+  mcpToolFullName,
 } from "../labels";
 import { useApp } from "../state";
 import { Modal } from "./Modal";
@@ -63,6 +66,17 @@ const EMPTY_FORM = {
   permission: DEFAULT_PERMISSION_MODE as PermissionMode,
 };
 
+/** 0.6.2: base built-ins sent together with any selected plugin/MCP tool. */
+const DEFAULT_ALLOWED_TOOLS = ["run_shell", "read_file", "http_request"];
+
+interface ExtensionOption {
+  /** Name passed in `allowed_tools` (plugin name or composed MCP tool name). */
+  id: string;
+  kind: "plugin" | "mcp";
+  label: string;
+  detail: string;
+}
+
 /**
  * Shared "新建会话" dialog used by the sidebar and the project workspace.
  * Every open starts from a blank form so a previous session's instructions are
@@ -84,6 +98,79 @@ export function NewSessionModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
+  /* 0.6.2: optional skills + plugin/MCP tools */
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [extensions, setExtensions] = useState<ExtensionOption[]>([]);
+  const [optionsLoading, setOptionsLoading] = useState(false);
+  const [optionsError, setOptionsError] = useState("");
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [selectedTools, setSelectedTools] = useState<string[]>([]);
+
+  const loadOptions = useCallback(async () => {
+    setOptionsLoading(true);
+    setOptionsError("");
+    const problems: string[] = [];
+    let nextSkills: Skill[] = [];
+    let nextExtensions: ExtensionOption[] = [];
+
+    try {
+      const response = await api.listSkills();
+      nextSkills = (response.skills ?? []).filter((skill) => skill.enabled);
+    } catch (reason) {
+      problems.push(errorMessage(reason, "读取技能列表失败"));
+    }
+
+    let servers: McpServer[] = [];
+    try {
+      const response = await api.getToolsWithExternal();
+      const plugins = response.groups?.plugins ?? response.external_tools ?? [];
+      const seen = new Set<string>();
+      for (const plugin of plugins) {
+        if (!plugin.enabled) continue;
+        const name = (plugin.name || plugin.id || "").trim();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        nextExtensions.push({
+          id: name,
+          kind: "plugin",
+          label: plugin.name || name,
+          detail: plugin.repo_url || plugin.id,
+        });
+      }
+      if (Array.isArray(response.groups?.mcp)) {
+        servers = response.groups.mcp;
+      } else {
+        // Compatibility: older /api/tools without groups.mcp.
+        servers = await api
+          .listMcpServers()
+          .then((value) => value.servers ?? [])
+          .catch(() => [] as McpServer[]);
+      }
+    } catch (reason) {
+      problems.push(errorMessage(reason, "读取工具列表失败"));
+    }
+
+    for (const server of servers) {
+      if (!server.enabled) continue;
+      for (const tool of server.tools ?? []) {
+        if (!tool.name) continue;
+        const id = mcpToolFullName(server.id, tool.name);
+        if (nextExtensions.some((item) => item.id === id)) continue;
+        nextExtensions.push({
+          id,
+          kind: "mcp",
+          label: `${server.name} · ${tool.name}`,
+          detail: tool.description || id,
+        });
+      }
+    }
+
+    setSkills(nextSkills);
+    setExtensions(nextExtensions);
+    setOptionsError(problems.join("；"));
+    setOptionsLoading(false);
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     setTitle(EMPTY_FORM.title);
@@ -93,7 +180,14 @@ export function NewSessionModal({
     setPermission(EMPTY_FORM.permission);
     setSubmitting(false);
     setError("");
-  }, [open, project?.id]);
+    setSelectedSkills([]);
+    setSelectedTools([]);
+    setSkills([]);
+    setExtensions([]);
+    setOptionsLoading(false);
+    setOptionsError("");
+    void loadOptions();
+  }, [open, project?.id, loadOptions]);
 
   if (!open || !project) return null;
 
@@ -111,7 +205,33 @@ export function NewSessionModal({
 
   const handlePermissionChange = (next: PermissionMode) => {
     setPermission(next);
-    if (next === "qa") setTeamEnabled(false);
+    if (next === "qa") {
+      setTeamEnabled(false);
+      // Q&A sessions never call tools; drop any pending tool selection.
+      setSelectedTools([]);
+    }
+    setError("");
+  };
+
+  const toggleSkill = (skillId: string, checked: boolean) => {
+    setSelectedSkills((previous) =>
+      checked
+        ? previous.includes(skillId)
+          ? previous
+          : [...previous, skillId]
+        : previous.filter((id) => id !== skillId),
+    );
+    setError("");
+  };
+
+  const toggleTool = (toolId: string, checked: boolean) => {
+    setSelectedTools((previous) =>
+      checked
+        ? previous.includes(toolId)
+          ? previous
+          : [...previous, toolId]
+        : previous.filter((id) => id !== toolId),
+    );
     setError("");
   };
 
@@ -134,12 +254,24 @@ export function NewSessionModal({
         title: title.trim() || undefined,
         reasoning_effort: reasoning,
       };
+      if (selectedSkills.length > 0) {
+        payload.skill_ids = selectedSkills;
+      }
       if (isQa) {
         // Read-only Q&A never starts a run or a team; only optional context is sent.
         if (trimmed) payload.instructions = trimmed;
       } else {
         payload.instructions = trimmed;
         payload.team_enabled = teamEnabled;
+        // 0.6.2: only send allowed_tools when extra plugin/MCP tools are
+        // selected; otherwise the backend default built-ins apply unchanged.
+        if (selectedTools.length > 0) {
+          const allowed: string[] = [...DEFAULT_ALLOWED_TOOLS];
+          for (const tool of selectedTools) {
+            if (!allowed.includes(tool)) allowed.push(tool);
+          }
+          payload.allowed_tools = allowed;
+        }
       }
       const created = await api.createSession(payload);
       onCreated(created);
@@ -305,6 +437,111 @@ export function NewSessionModal({
             ))}
           </select>
         </Field>
+
+        <fieldset className="field field--fieldset">
+          <legend className="field__label">技能（可选）</legend>
+          <p className="field__hint">
+            勾选已启用的技能，把它们的说明与清单注入本会话的规划 / 执行上下文；仅问答会话也可用技能辅助回答。默认不选。
+          </p>
+          {optionsLoading ? (
+            <p className="muted">正在读取技能选项…</p>
+          ) : skills.length === 0 ? (
+            <p className="muted">没有已启用的技能。可在「工具与扩展 → 技能」新增或启用。</p>
+          ) : (
+            <div className="choice-grid">
+              {skills.map((skill) => {
+                const checked = selectedSkills.includes(skill.id);
+                return (
+                  <label
+                    key={skill.id}
+                    className={`choice-item${checked ? " is-checked" : ""}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(event) => toggleSkill(skill.id, event.target.checked)}
+                      disabled={submitting}
+                    />
+                    <span className="choice-item__body">
+                      <span className="choice-item__title">
+                        <strong>{skill.name}</strong>
+                        {skill.builtin ? <span className="pill">内置</span> : null}
+                        {skill.tags?.length ? (
+                          <span className="choice-item__tags">{skill.tags.join(" · ")}</span>
+                        ) : null}
+                      </span>
+                      {skill.description ? (
+                        <small className="choice-item__desc">{skill.description}</small>
+                      ) : null}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </fieldset>
+
+        <fieldset className="field field--fieldset">
+          <legend className="field__label">附加工具（插件 / MCP，可选）</legend>
+          {isQa ? (
+            <p className="field__hint">
+              仅问答会话只读回答，不调用任何工具，因此不附加插件 / MCP 工具。
+            </p>
+          ) : (
+            <>
+              <p className="field__hint">
+                默认不选（仅使用默认内置工具）。勾选后会以 run_shell、read_file、http_request
+                加所选插件 / MCP 工具作为本会话的 allowed_tools；这些工具仍受权限模式与项目 RoE 约束。
+              </p>
+              {optionsLoading ? (
+                <p className="muted">正在读取插件与 MCP 工具…</p>
+              ) : extensions.length === 0 ? (
+                <p className="muted">
+                  没有已启用的插件或 MCP 工具可附加。可在「工具与扩展」中启用插件 / MCP 服务器。
+                </p>
+              ) : (
+                <div className="choice-grid">
+                  {extensions.map((option) => {
+                    const checked = selectedTools.includes(option.id);
+                    return (
+                      <label
+                        key={`${option.kind}:${option.id}`}
+                        className={`choice-item${checked ? " is-checked" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(event) => toggleTool(option.id, event.target.checked)}
+                          disabled={submitting}
+                        />
+                        <span className="choice-item__body">
+                          <span className="choice-item__title">
+                            <strong>{option.label}</strong>
+                            <span className="pill">
+                              {option.kind === "mcp" ? "MCP" : "插件"}
+                            </span>
+                          </span>
+                          <small className="choice-item__desc">
+                            <code>{option.id}</code>
+                            {option.detail && option.detail !== option.id
+                              ? ` · ${option.detail}`
+                              : ""}
+                          </small>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </fieldset>
+        {optionsError ? (
+          <p className="field__hint text-warn" role="status">
+            部分可选项未能读取：{optionsError}。仍可继续创建会话（按默认内置工具）。
+          </p>
+        ) : null}
+
         {isQa ? (
           <p className="muted permission-team-note">
             团队协作已关闭：仅问答会话不会启动智能体团队会诊。

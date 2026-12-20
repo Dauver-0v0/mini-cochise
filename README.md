@@ -1,13 +1,15 @@
-# Mini Cochise 0.6.1
+# Mini Cochise 0.6.2
 
 可在本机真实执行的红队 Agent 工作台：项目/历史项目工作区、资产气泡图、
 聊天式 Agent 对话、多厂商模型设置、确定性 recon、工具审批/RoE、报告与人工复核、
 跨会话项目记忆；0.6.0 新增会话管理（置顶/重命名/分叉/复制/归档）、推理等级、
 三专家智能体团队协作、数据目录设置与工具启停/删除；0.6.1 完成审计修复：
 会话级权限模式（仅问答 / 沙箱 / 完全权限）、工具白名单硬校验、recon 审批门、
-角色中文化与工具四分类、数据目录校验与待重启展示、审批默认修复等。
+角色中文化与工具四分类、数据目录校验与待重启展示、审批默认修复等；
+0.6.2 落地全部后续项：项目级数据目录与迁移、会话/项目删除、项目累计预算、
+每会话 workspace 与容器级 egress 硬隔离、MCP stdio 接入、技能库、工具接入进度持久化。
 
-## 0.6.1 快速开始
+## 0.6.2 快速开始
 
 ```powershell
 Set-Location "F:\homework\大语言模型\mini-cochise"
@@ -26,13 +28,19 @@ powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
 4. 中间气泡图查看资产并直接在气泡上下命令；右侧聊天窗口给 Agent 发指令、
    审批工具调用；会话菜单可置顶/重命名/分叉/复制会话 ID/其他应用打开/归档；
    顶部 **报告** 查看/下载报告并做人工复核。
+5. 0.6.2 新增：**工具与扩展** 中管理 MCP 服务器（stdio 真实接入）与技能；
+   **新建会话** 可勾选技能与插件/MCP 工具；**设置 → 数据目录** 可扫描并迁移旧布局
+   到项目级目录；会话菜单新增删除；项目设置可设 Token / 费用累计上限。
 
 调研与设计：[docs/research-0.5.0-benchmark.md](docs/research-0.5.0-benchmark.md)；
-前后端契约：[docs/0.6.1-api-contract.md](docs/0.6.1-api-contract.md)；
+前后端契约：[docs/0.6.2-api-contract.md](docs/0.6.2-api-contract.md)；
 发布说明：[docs/release/README.md](docs/release/README.md)。
 
-数据默认落在 `logs/`（`logs/workspace/` 与 `logs/sessions/`，不进入 Git 或发布包）。
+数据默认落在 `logs/`；0.6.2 起项目、会话、日志与报告按 `logs/projects/<project_id>/`
+存放（旧 `logs/workspace/`、`logs/sessions/` 仍可读取，并可在设置里迁移）。
 可在 **设置 → 数据目录** 修改，或设置环境变量 `MINI_COCHISE_DATA_DIR`；保存后重启后端生效。
+实时会话默认启用每会话隔离容器与 scope 限定的 egress 代理（`MINI_COCHISE_PER_SESSION_RUNTIME=1`，
+由 `start-agent.ps1` 自动设置并构建 `mini-cochise-egress-proxy:local` 镜像）。
 发布包不包含 VM 靶场；目标在页面中指定，只对授权目标使用。
 
 ## 课程项目基线

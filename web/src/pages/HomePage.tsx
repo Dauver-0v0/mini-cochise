@@ -24,6 +24,8 @@ import {
   StatusPill,
   errorMessage,
   formatDateTime,
+  formatTokens,
+  formatUsd,
   shortId,
   splitLines,
 } from "../components/ui";
@@ -48,6 +50,12 @@ function ProjectCard({
           <span>
             <Icon name="book" size={16} /> {project.memory_count} 记忆
           </span>
+          {project.usage ? (
+            <span title="项目全部会话累计用量">
+              <Icon name="sparkles" size={16} /> {formatTokens(project.usage.total_tokens)} Token ·{" "}
+              {formatUsd(project.usage.total_cost)}
+            </span>
+          ) : null}
         </div>
       </div>
       {project.description ? (
@@ -453,6 +461,29 @@ export function HomePage() {
                 <span>会话 / 记忆</span>
                 <strong>
                   {detail.project.session_count} 个会话 · {detail.project.memory_count} 条记忆
+                </strong>
+              </div>
+              {detail.project.usage ? (
+                <div>
+                  <span>累计用量</span>
+                  <strong>
+                    {formatTokens(detail.project.usage.total_tokens)} Token ·{" "}
+                    {formatUsd(detail.project.usage.total_cost)} ·{" "}
+                    {detail.project.usage.session_count} 会话
+                  </strong>
+                </div>
+              ) : null}
+              <div>
+                <span>项目预算上限</span>
+                <strong>
+                  Token{" "}
+                  {detail.project.budget_tokens && detail.project.budget_tokens > 0
+                    ? formatTokens(detail.project.budget_tokens)
+                    : "不限"}{" "}
+                  · 费用{" "}
+                  {detail.project.budget_cost && detail.project.budget_cost > 0
+                    ? formatUsd(detail.project.budget_cost)
+                    : "不限"}
                 </strong>
               </div>
             </div>

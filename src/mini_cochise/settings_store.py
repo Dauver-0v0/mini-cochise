@@ -192,6 +192,58 @@ class SettingsStore:
         atomic_write_json(self.secrets_path, secrets)
         restrict_file_permissions(self.secrets_path)
 
+    # ------------------------------------------------------------------ generic secrets (0.6.2)
+    def get_secret(self, key: str) -> str:
+        """Read one stored secret value (never exposed through the API)."""
+
+        with self._lock:
+            return self._load_secrets().get(str(key), "")
+
+    def set_secret(self, key: str, value: str) -> None:
+        key = str(key)
+        text = str(value)
+        with self._lock:
+            secrets = self._load_secrets()
+            if text == "":
+                secrets.pop(key, None)
+            else:
+                secrets[key] = text
+            self._save_secrets(secrets)
+
+    def delete_secret(self, key: str) -> bool:
+        key = str(key)
+        with self._lock:
+            secrets = self._load_secrets()
+            if key not in secrets:
+                return False
+            secrets.pop(key, None)
+            self._save_secrets(secrets)
+            return True
+
+    def secrets_with_prefix(self, prefix: str) -> dict[str, str]:
+        prefix = str(prefix)
+        with self._lock:
+            secrets = self._load_secrets()
+        return {
+            key: value for key, value in secrets.items() if key.startswith(prefix)
+        }
+
+    def replace_secrets_with_prefix(
+        self, prefix: str, values: dict[str, str]
+    ) -> None:
+        """Replace every secret under ``prefix`` with ``values`` (key -> value)."""
+
+        prefix = str(prefix)
+        with self._lock:
+            secrets = self._load_secrets()
+            for key in [key for key in secrets if key.startswith(prefix)]:
+                secrets.pop(key, None)
+            for key, value in values.items():
+                text = str(value)
+                if text != "":
+                    secrets[f"{prefix}{key}"] = text
+            self._save_secrets(secrets)
+
     def _public_provider(
         self, provider: dict[str, Any], secrets: dict[str, str]
     ) -> dict[str, Any]:
