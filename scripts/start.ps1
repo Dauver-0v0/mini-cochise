@@ -61,6 +61,27 @@ if (-not $attackerRunning) {
     }
 }
 
+# A fresh release does not ship .venv. Prepare it before check_env runs
+# `uv run python --version`, otherwise an offline machine with a warm uv
+# cache could fail the Python check before the sync step below is reached.
+$venvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $venvPython)) {
+    Write-Host "[INFO] Preparing Python environment with uv sync..." -ForegroundColor DarkGray
+    Push-Location $projectRoot
+    try {
+        & uv sync --offline 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            & uv sync
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[FAIL] uv sync failed." -ForegroundColor Red
+            exit 1
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
 # Run the same environment checks used by the operator. Mock/UI startup is
 # allowed by default; pass -RequireLive for a live demo.
 $checkScript = Join-Path $PSScriptRoot "check_env.ps1"
