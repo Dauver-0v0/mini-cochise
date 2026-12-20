@@ -190,6 +190,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1
 发布包可通过 `uv run python scripts/package_release.py --version 0.4.0` 生成；
 默认放在 `release/`，不包含 VM 靶场、`.env`、日志、缓存和密钥。Git 标签
 `v*` 会触发 `.github/workflows/release.yml` 创建 GitHub Release。
+当前发布页：<https://github.com/Dauver-0v0/mini-cochise/releases/tag/v0.4.0>。
 
 ## 当前状态
 
