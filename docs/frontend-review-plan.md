@@ -142,8 +142,8 @@ RedAmon 采用 MIT 许可；这里参考产品结构和控制机制，不复制�
 | S8c | 确定性 recon 预扫描与证据落图 | `executor.py`/专用 preprocessing + assets | 目标可达时先收集端口/端点/响应头并写入资产与 evidence；失败不编造发现 | 待执行 |
 | S8d | 项目级跨会话记忆与 finding 汇总 | KB + SQLite 项目摘要 + 报告 | 新会话加载本项目历史发现/失败；其他项目不可见 | 待执行 |
 | S9 | 浏览器端到端验收：干净目录构建、同源 8000、真实 live 目标、异常路径 | Playwright/Chrome CDP + `check_env.ps1` | 目标可配置；真实工具可运行；无 VM 依赖 | 进行中：已用 API 在 `host.docker.internal:9999` 跑通自定义 live 目标；浏览器表单待正式验收 |
-| S10 | 拆分 release 内容，排除 VM 靶场；实现 `package_release.ps1` 与 release check | `scripts/`, `lab/attacker`, `.github/workflows` | ZIP 无 `.env`/日志/VM/密钥；解压后可启动 | 待执行 |
-| S11 | Git 提交、推送 `main`、打 tag、创建 GitHub Release 与校验和 | `git`, GitHub Release | 仓库和 Release 可从 GitHub 看到；ZIP 可下载 | 待执行 |
+| S10 | 拆分 release 内容，排除 VM 靶场；实现打包器和 release check | `scripts/package_release.py`, `lab/attacker`, `.github/workflows` | ZIP 无 `.env`/日志/VM/密钥；解压后可启动 | 完成：本地 ZIP 0.4.0 已生成并验证启动；CI workflow 已加入 |
+| S11 | Git 提交、推送 `main`、打 tag、创建 GitHub Release 与校验和 | `git`, GitHub Release | 仓库和 Release 可从 GitHub 看到；ZIP 可下载 | 进行中：main 已推送；tag/Release 发布中 |
 | S12 | 最终彩排：按 README 从 Release ZIP 解压启动并跑一次真实 live 会话 | release ZIP + README | 现场单端口可用；备份日志/截图齐全 | 待执行 |
 
 ### 6.1 实施顺序与提交点
@@ -159,6 +159,12 @@ RedAmon 采用 MIT 许可；这里参考产品结构和控制机制，不复制�
 ## 7. 开工前待确认/约定
 
 - 仓库：`git@github.com:Dauver-0v0/mini-cochise.git`，分支 `main`。
-- GitHub Release 认证方式：优先使用 GitHub Actions（推送 tag 后由仓库 Token 创建 Release）；本机没有 `gh`，需要 PAT 时由用户在本机注入环境变量，不写入仓库。
+- GitHub Release 认证方式：使用 GitHub Actions（推送 tag 后由仓库 Token 创建 Release）；本机没有 `gh`，不保存 PAT 到仓库。
 - 正式任务 P01–P12 保留现有 verifier；开放式“任意靶场检测”使用无 verifier 的 `detect` 会话，报告字段与成功判定和正式评测分开记录。
 - 目前 Codex 的前端页面先作为基线，不推倒重写；在既有 `App.tsx`/`DataDrawer.tsx` 上增量接入。
+
+### 6.2 本轮已经推进的实现
+
+- 已接通 `POST /api/sessions` 的自定义目标路径、`GET /api/tasks` 和前端目标地址/检测指令表单。
+- 已用本地 HTTP 目标 `http://host.docker.internal:9999/` 启动真实 live 会话，Planner/Executor 执行了 4 次工具调用并正常结束。
+- 已建立 RedAmon 参考优化项（项目工作区、确定性 recon、Tool Confirmation/RoE、跨会话记忆）；这些仍属于后续 Step，当前版本不冒充已完成。

@@ -38,6 +38,8 @@ npm run dev
 
 「启动会话」沿用 `POST /api/sessions`，并打开返回的 `/session/{id}`。
 工作台保留「模拟 / 实时」选择；后端离线时界面初始值为「模拟」。
+填写「目标地址」后，按钮变为「启动检测」，请求携带 `target_url` 与
+`instructions` 创建自定义 live 任务；留空时仍启动 P01 演示。
 
 ## 工作台
 
