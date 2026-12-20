@@ -121,6 +121,7 @@ class Planner:
             "task": task_payload,
             "kb_summary": kb_summary,
             "remaining_budget": budget.model_dump(),
+            "reasoning_effort": getattr(self.client, "reasoning_effort", "auto"),
         }
         if external_tools:
             context["external_tools"] = external_tools

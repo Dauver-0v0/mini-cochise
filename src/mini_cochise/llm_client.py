@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from pydantic import Field, SecretStr
 
-from .models import StrictModel
+from .models import REASONING_EFFORTS, StrictModel
 
 LLMRole = Literal["planner", "executor", "compressor"]
 
@@ -225,6 +225,17 @@ def _redact(text: str, secret: str) -> str:
     return text.replace(secret, "[REDACTED]") if secret else text
 
 
+def _is_reasoning_effort_rejection(exc: Exception) -> bool:
+    """Whether a provider error looks like it rejected the reasoning_effort parameter."""
+
+    text = str(exc).lower()
+    return (
+        "reasoning_effort" in text
+        or "reasoning effort" in text
+        or "reasoning-effort" in text
+    )
+
+
 class LLMClient:
     """Call LiteLLM by role, or return offline mock responses without network access."""
 
@@ -236,6 +247,7 @@ class LLMClient:
         log_path: Path | str | None = None,
         mock_handler: Callable[[str, list[dict[str, str]]], str] | None = None,
         completion_fn: Callable[..., Any] | None = None,
+        reasoning_effort: str = "auto",
     ) -> None:
         _sanitize_no_proxy()
         self.config = config or LLMConfig.from_env()
@@ -244,6 +256,19 @@ class LLMClient:
         self.mock_handler = mock_handler
         self.completion_fn = completion_fn
         self.calls: list[LLMResponse] = []
+        self._reasoning_effort = "auto"
+        self.reasoning_effort = reasoning_effort
+
+    @property
+    def reasoning_effort(self) -> str:
+        return self._reasoning_effort
+
+    @reasoning_effort.setter
+    def reasoning_effort(self, value: str | None) -> None:
+        normalized = str(value or "auto").strip().lower()
+        if normalized not in REASONING_EFFORTS:
+            normalized = "auto"
+        self._reasoning_effort = normalized
 
     @staticmethod
     def _normalize_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
@@ -293,6 +318,37 @@ class LLMClient:
                 return litellm.completion(**fallback)
             raise
 
+    def _invoke_provider(
+        self, call_kwargs: dict[str, Any], *, api_key: str
+    ) -> Any:
+        """Invoke the provider, falling back once without reasoning_effort."""
+
+        def _run(kwargs: dict[str, Any]) -> Any:
+            if self.completion_fn is not None:
+                return self.completion_fn(**kwargs)
+            return self._call_litellm(**kwargs)
+
+        try:
+            return _run(call_kwargs)
+        except LLMError:
+            raise
+        except Exception as exc:
+            if "reasoning_effort" in call_kwargs and _is_reasoning_effort_rejection(exc):
+                fallback = {
+                    key: value
+                    for key, value in call_kwargs.items()
+                    if key != "reasoning_effort"
+                }
+                try:
+                    return _run(fallback)
+                except LLMError:
+                    raise
+                except Exception as fallback_exc:
+                    message = _redact(str(fallback_exc), api_key)
+                    raise LLMClientError(f"LLM call failed: {message}") from fallback_exc
+            message = _redact(str(exc), api_key)
+            raise LLMClientError(f"LLM call failed: {message}") from exc
+
     def complete(
         self,
         role: LLMRole,
@@ -302,6 +358,7 @@ class LLMClient:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         mock_response: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         _sanitize_no_proxy()
         if role not in _ROLE_ENV:
@@ -344,16 +401,17 @@ class LLMClient:
                 call_kwargs["max_tokens"] = max_tokens
             if response_format is not None:
                 call_kwargs["response_format"] = response_format
-            try:
-                if self.completion_fn is not None:
-                    raw = self.completion_fn(**call_kwargs)
-                else:
-                    raw = self._call_litellm(**call_kwargs)
-            except LLMError:
-                raise
-            except Exception as exc:
-                message = _redact(str(exc), api_key)
-                raise LLMClientError(f"LLM call failed: {message}") from exc
+            effort = (
+                reasoning_effort
+                if reasoning_effort is not None
+                else self.reasoning_effort
+            )
+            effort = str(effort or "auto").strip().lower()
+            if effort not in REASONING_EFFORTS:
+                effort = "auto"
+            if effort != "auto":
+                call_kwargs["reasoning_effort"] = effort
+            raw = self._invoke_provider(call_kwargs, api_key=api_key)
             usage = _extract_usage(raw)
             usage.duration_ms = max(
                 0, int(round((time.perf_counter() - started) * 1000))

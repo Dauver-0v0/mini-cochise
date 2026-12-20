@@ -20,7 +20,9 @@ import {
 import { useApp } from "../state";
 import { AssetBubbleGraph } from "../components/AssetBubbleGraph";
 import { ChatPanel, type ChatPanelHandle } from "../components/ChatPanel";
+import { NewSessionModal } from "../components/NewSessionModal";
 import { ProjectSettingsModal } from "../components/ProjectSettingsModal";
+import { SessionActionsMenu } from "../components/SessionActionsMenu";
 import {
   EmptyBlock,
   ErrorBlock,
@@ -31,7 +33,9 @@ import {
   TERMINAL_STATUSES,
   errorMessage,
   formatDateTime,
+  sessionTitle,
   shortId,
+  sortSessions,
 } from "../components/ui";
 
 function eventKey(event: ApiEvent): string {
@@ -80,7 +84,8 @@ export function ProjectWorkspace() {
   const [redirecting, setRedirecting] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
-  const [actionBusy, setActionBusy] = useState<"" | "stop" | "retry" | "new">("");
+  const [actionBusy, setActionBusy] = useState<"" | "stop" | "retry">("");
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [sseState, setSseState] = useState<SseState>("connecting");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -397,28 +402,63 @@ export function ProjectWorkspace() {
     [navigate],
   );
 
-  const createProjectSession = useCallback(async () => {
-    if (!project || actionBusy) return;
-    setActionBusy("new");
-    setActionError("");
-    try {
-      const created = await api.createSession({
-        task_id: "P01",
-        mode:
-          project.target_url && project.target_url.trim() ? "live" : "mock",
-        project_id: project.id,
-      });
+  const handleSessionCreated = useCallback(
+    (created: SessionRecord) => {
+      setNewSessionOpen(false);
       setSessions((previous) => [
         created,
         ...previous.filter((item) => item.id !== created.id),
       ]);
       navigateToSession(created);
-    } catch (reason) {
-      setActionError(errorMessage(reason, "新建会话失败"));
-    } finally {
-      setActionBusy("");
-    }
-  }, [actionBusy, navigateToSession, project]);
+    },
+    [navigateToSession],
+  );
+
+  const handleSessionForked = useCallback(
+    (created: SessionRecord) => {
+      setSessions((previous) => [
+        created,
+        ...previous.filter((item) => item.id !== created.id),
+      ]);
+      navigateToSession(created);
+    },
+    [navigateToSession],
+  );
+
+  const applySessionUpdate = useCallback(
+    (next: SessionRecord) => {
+      setSession((previous) =>
+        previous && previous.id === next.id
+          ? {
+              ...previous,
+              ...next,
+              events:
+                next.events && next.events.length
+                  ? next.events
+                  : previous.events,
+              messages: next.messages ?? previous.messages,
+            }
+          : previous,
+      );
+      const currentList = sessionsRef.current.some((item) => item.id === next.id)
+        ? sessionsRef.current.map((item) =>
+            item.id === next.id ? { ...item, ...next } : item,
+          )
+        : [next, ...sessionsRef.current];
+      sessionsRef.current = currentList;
+      setSessions(currentList);
+      const pid = liveRef.current.projectId;
+      if (pid) {
+        setWorkspace({
+          projectId: pid,
+          project: liveRef.current.project,
+          sessions: currentList,
+          activeSessionId: liveRef.current.sessionId,
+        });
+      }
+    },
+    [setWorkspace],
+  );
 
   const stopSession = useCallback(async () => {
     if (!session || actionBusy || TERMINAL_STATUSES.has(session.status)) return;
@@ -543,9 +583,10 @@ export function ProjectWorkspace() {
 
   const isTerminal = session ? TERMINAL_STATUSES.has(session.status) : true;
   const sessionOptions = useMemo(() => {
-    if (!session) return sessions;
-    if (sessions.some((item) => item.id === session.id)) return sessions;
-    return [session, ...sessions];
+    const sorted = sortSessions(sessions);
+    if (!session) return sorted;
+    if (sorted.some((item) => item.id === session.id)) return sorted;
+    return sortSessions([session, ...sorted]);
   }, [session, sessions]);
 
   if (loading || redirecting) {
@@ -617,6 +658,14 @@ export function ProjectWorkspace() {
             {session?.parent_session_id ? (
               <span className="pill pill--accent">续跑会话</span>
             ) : null}
+            {session?.title?.trim() ? (
+              <span
+                className="pill ws-header__session-title"
+                title={`自定义会话标题：${sessionTitle(session)}`}
+              >
+                {sessionTitle(session)}
+              </span>
+            ) : null}
           </div>
           <div className="ws-header__meta">
             <span className="meta-item">
@@ -672,23 +721,30 @@ export function ProjectWorkspace() {
               >
                 {sessionOptions.map((item) => (
                   <option key={item.id} value={item.id}>
-                    {shortId(item.id, 6)} · {item.status} ·{" "}
-                    {formatDateTime(item.created_at)}
+                    {sessionTitle(item)} · {shortId(item.id, 6)} · {item.status}
+                    {item.archived ? " · 已归档" : ""}
                   </option>
                 ))}
               </select>
             </label>
           ) : null}
+          {session ? (
+            <SessionActionsMenu
+              session={session}
+              onUpdated={applySessionUpdate}
+              onForked={handleSessionForked}
+              triggerClassName="ws-header__menu"
+            />
+          ) : null}
           {project ? (
             <button
               type="button"
               className="btn btn--primary"
-              onClick={() => void createProjectSession()}
+              onClick={() => setNewSessionOpen(true)}
               disabled={actionBusy !== ""}
-              aria-busy={actionBusy === "new"}
             >
-              <Icon name={actionBusy === "new" ? "refresh" : "plus"} size={18} />
-              {actionBusy === "new" ? "正在新建…" : "新建会话"}
+              <Icon name="plus" size={18} />
+              新建会话
             </button>
           ) : null}
           {session ? (
@@ -773,11 +829,11 @@ export function ProjectWorkspace() {
                   <button
                     type="button"
                     className="btn btn--primary btn--lg"
-                    onClick={() => void createProjectSession()}
+                    onClick={() => setNewSessionOpen(true)}
                     disabled={actionBusy !== ""}
                   >
                     <Icon name="plus" size={20} />
-                    {actionBusy === "new" ? "正在启动…" : "开始第一次检测"}
+                    开始第一次检测
                   </button>
                 ) : null}
               </EmptyBlock>
@@ -795,6 +851,7 @@ export function ProjectWorkspace() {
             onDecideApproval={decideApproval}
             onFollowUp={handleFollowUp}
             onRefresh={() => void reloadData()}
+            onSessionUpdated={applySessionUpdate}
           />
         ) : (
           <aside className="chat-panel chat-panel--empty" aria-label="项目概览">
@@ -857,11 +914,11 @@ export function ProjectWorkspace() {
                   <button
                     type="button"
                     className="btn btn--primary btn--block btn--lg"
-                    onClick={() => void createProjectSession()}
+                    onClick={() => setNewSessionOpen(true)}
                     disabled={actionBusy !== ""}
                   >
-                    <Icon name={actionBusy === "new" ? "refresh" : "plus"} size={20} />
-                    {actionBusy === "new" ? "正在启动…" : "新建会话并开始检测"}
+                    <Icon name="plus" size={20} />
+                    新建会话并开始检测
                   </button>
                 </div>
               ) : null}
@@ -879,6 +936,13 @@ export function ProjectWorkspace() {
           onRefresh={refreshProject}
         />
       ) : null}
+
+      <NewSessionModal
+        open={newSessionOpen}
+        project={project}
+        onClose={() => setNewSessionOpen(false)}
+        onCreated={handleSessionCreated}
+      />
     </div>
   );
 }

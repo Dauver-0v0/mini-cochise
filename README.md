@@ -1,10 +1,11 @@
-# Mini Cochise 0.5.0
+# Mini Cochise 0.6.0
 
 可在本机真实执行的红队 Agent 工作台：项目/历史项目工作区、资产气泡图、
 聊天式 Agent 对话、多厂商模型设置、确定性 recon、工具审批/RoE、报告与人工复核、
-跨会话项目记忆。
+跨会话项目记忆；0.6.0 新增会话管理（置顶/重命名/分叉/复制/归档）、推理等级、
+三专家智能体团队协作、数据目录设置与工具启停/删除。
 
-## 0.5.0 快速开始
+## 0.6.0 快速开始
 
 ```powershell
 Set-Location "F:\homework\大语言模型\mini-cochise"
@@ -13,20 +14,23 @@ cd web; npm ci; npm run build; cd ..
 powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
 ```
 
-打开 `http://127.0.0.1:8000/`：
+打开 `http://127.0.0.1:9167/`：
 
 1. 首次使用进入左下角 **设置 → 模型供应商**，添加 Base URL / API Key / 模型，
    测试连接，并在 **角色分配** 指定 Planner / Executor / Compressor；无需预先改 `.env`。
 2. 回到主页，在右侧 **新建项目** 填写目标 URL、scope、检测指令与是否开启工具审批。
-3. 进入项目工作区后点击 **新建会话 / 开始第一次检测**。
+3. 进入项目工作区后点击 **新建会话**：每次填写独立的会话标题、首条检测指令、
+   推理等级与是否启用团队协作，不会复用上一个会话的指令。
 4. 中间气泡图查看资产并直接在气泡上下命令；右侧聊天窗口给 Agent 发指令、
-   审批工具调用；顶部 **报告** 查看/下载报告并做人工复核。
+   审批工具调用；会话菜单可置顶/重命名/分叉/复制会话 ID/其他应用打开/归档；
+   顶部 **报告** 查看/下载报告并做人工复核。
 
 调研与设计：[docs/research-0.5.0-benchmark.md](docs/research-0.5.0-benchmark.md)；
-前后端契约：[docs/0.5.0-api-contract.md](docs/0.5.0-api-contract.md)；
+前后端契约：[docs/0.6.0-api-contract.md](docs/0.6.0-api-contract.md)；
 发布说明：[docs/release/README.md](docs/release/README.md)。
 
-数据落在 `logs/workspace/` 与 `logs/sessions/`（不进入 Git 或发布包）。
+数据默认落在 `logs/`（`logs/workspace/` 与 `logs/sessions/`，不进入 Git 或发布包）。
+可在 **设置 → 数据目录** 修改，或设置环境变量 `MINI_COCHISE_DATA_DIR`；保存后重启后端生效。
 发布包不包含 VM 靶场；目标在页面中指定，只对授权目标使用。
 
 ## 课程项目基线
@@ -107,7 +111,7 @@ EXECUTOR_MODEL=deepseek/deepseek-flash
 COMPRESSOR_MODEL=deepseek/deepseek-flash
 LITELLM_API_KEY=your-model-provider-key
 MINI_COCHISE_MODE=live
-MINI_COCHISE_PORT=8000
+MINI_COCHISE_PORT=9167
 
 TARGET_VM_IP=192.168.132.11
 TARGET_WEB_PORT=8080
@@ -132,17 +136,17 @@ powershell -ExecutionPolicy Bypass -File scripts\demo.ps1 -TaskId P01 -Mode live
 ```
 
 `start.ps1` 会检查 Docker 和目标 VM、启动 attacker 容器（若未运行）、读取
-`.env`、执行 `npm run build`、在 `127.0.0.1:8000` 启动 FastAPI 并打开浏览器。
-如果 8000 被占用，先停止旧进程，或使用 `-Port 8010`。单端口模式下：
+`.env`、执行 `npm run build`、在 `127.0.0.1:9167` 启动 FastAPI 并打开浏览器。
+如果 9167 被占用，先停止旧进程，或使用 `-Port 9177`。单端口模式下：
 
 ```text
-http://127.0.0.1:8000/       -> 前端 SPA
-http://127.0.0.1:8000/api/   -> FastAPI
+http://127.0.0.1:9167/       -> 前端 SPA
+http://127.0.0.1:9167/api/   -> FastAPI
 ```
 
 `demo.ps1` 默认使用正式任务 `P01` 和 `live` 模式；它会调用
 `POST /api/lab/reset` 重置 attacker 容器与目标 VM，再创建固定任务 session，
-打印并打开 `http://127.0.0.1:8000/session/<session-id>`。脚本会拒绝
+打印并打开 `http://127.0.0.1:9167/session/<session-id>`。脚本会拒绝
 非 `P01`–`P12` 的任务，并在 `live_configured=false` 时阻止 live 演示，
 避免用 mock 或预录结果冒充现场运行。
 
@@ -155,13 +159,13 @@ http://127.0.0.1:8000/api/   -> FastAPI
 
 ```text
 Mini Cochise is running:
-  UI + API : http://127.0.0.1:8000/
+  UI + API : http://127.0.0.1:9167/
   ...
 Demo session started.
   Task     : P01 (...)
   Mode     : live
   Session  : sess-...
-  URL      : http://127.0.0.1:8000/session/sess-...
+  URL      : http://127.0.0.1:9167/session/sess-...
 ```
 
 在 Session Workspace 中应看到 `run_start`、Planner 规划、`http_request` /
@@ -187,9 +191,9 @@ Demo session started.
 - **Live 演示被阻止**：`.env` 缺少模型或 Key，或修改 `.env` 后未重启后端；
   重新运行 `scripts/start.ps1`，并确认 `/api/settings` 的
   `live_configured=true`。
-- **端口 8000 被占用**：停止旧服务，或用
-  `scripts/start.ps1 -Port 8010`，并把 `demo.ps1` 的 `-BaseUrl` 改为
-  `http://127.0.0.1:8010`。
+- **端口 9167 被占用**：停止旧服务，或用
+  `scripts/start.ps1 -Port 9177`，并把 `demo.ps1` 的 `-BaseUrl` 改为
+  `http://127.0.0.1:9177`。
 - **前端空白或 `/` 返回 503**：在 `web/` 执行 `npm run build`，再重启后端。
 - **demo 重置失败**：检查 `.env` 中的 `TARGET_VM_SSH_*`、SSH 用户是否能执行
   VM 内 Docker；也可以手动 `bash target/reset.sh reset` 后使用
@@ -263,7 +267,7 @@ Web 端口和 API 配置。备用轨迹与 30 秒截图序列见 `logs/demo_back
 ```powershell
 uv run python -m mini_cochise.cli list-tasks
 uv run python -m mini_cochise.cli lab-smoke
-uv run python -m mini_cochise.cli serve --host 127.0.0.1 --port 8000
+uv run python -m mini_cochise.cli serve --host 127.0.0.1 --port 9167
 uv run python -m mini_cochise.cli plan --task P01 --mock
 uv run python -m mini_cochise.cli run --task P01 --config configs/demo.yaml --mock
 uv run python -m mini_cochise.cli run --task P12 --config configs/demo.yaml --mock --reset

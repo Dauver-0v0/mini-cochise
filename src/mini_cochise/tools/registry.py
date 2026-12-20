@@ -104,6 +104,7 @@ class ToolRegistry:
         max_http_body_chars: int = MAX_HTTP_BODY_CHARS,
         container_workspace: str | None = None,
         external_service: GitHubToolService | None = None,
+        disabled_builtin_tools: Sequence[str] | None = None,
     ) -> None:
         self.runner = runner or SubprocessRunner()
         self.attacker_container = attacker_container
@@ -114,6 +115,9 @@ class ToolRegistry:
         self.logger = logger or LabLog(None)
         self.max_http_body_chars = max_http_body_chars
         self.external_service = external_service
+        self.disabled_builtin_tools: set[str] = {
+            str(name) for name in (disabled_builtin_tools or ()) if str(name) in TOOL_NAMES
+        }
         if container_workspace is not None:
             if not container_workspace.startswith("/") or ".." in container_workspace.split("/"):
                 raise ValueError("container_workspace must be an absolute path without '..'")
@@ -130,6 +134,7 @@ class ToolRegistry:
         scope: Sequence[str] | None = None,
         task: TaskManifest | None = None,
         tasks_dir: Path | str | None = None,
+        disabled_builtin_tools: Sequence[str] | None = None,
     ) -> "ToolRegistry":
         return cls(
             runner=env.runner,
@@ -139,6 +144,7 @@ class ToolRegistry:
             task=task,
             tasks_dir=tasks_dir,
             logger=env.log,
+            disabled_builtin_tools=disabled_builtin_tools,
         )
 
     @classmethod
@@ -152,6 +158,7 @@ class ToolRegistry:
         logger: LabLog | None = None,
         container_workspace: str | None = None,
         external_service: GitHubToolService | None = None,
+        disabled_builtin_tools: Sequence[str] | None = None,
     ) -> "ToolRegistry":
         scope: list[str] = list(task.scope)
         if task.target is not None:
@@ -167,11 +174,12 @@ class ToolRegistry:
             logger=logger,
             container_workspace=container_workspace,
             external_service=external_service,
+            disabled_builtin_tools=disabled_builtin_tools,
         )
 
     @property
     def available_tools(self) -> list[str]:
-        names = list(TOOL_NAMES)
+        names = [name for name in TOOL_NAMES if name not in self.disabled_builtin_tools]
         if self.external_service is not None:
             for manifest in self.external_service.enabled_tools():
                 for name in (manifest.name, manifest.id):
@@ -489,6 +497,8 @@ class ToolRegistry:
             if not isinstance(args, dict):
                 return _fail(tool, "tool arguments must be a dictionary")
             return self._call_external(manifest, args)
+        if tool in self.disabled_builtin_tools:
+            return _fail(tool, f"tool is disabled: {tool}")
         if args is None:
             args = {}
         if not isinstance(args, dict):

@@ -6,6 +6,7 @@ import {
   type RoleMap,
   type Settings,
   type SettingsPatch,
+  type StorageInfo,
   type ThemeName,
 } from "../api";
 import { applyAppearance, clampFontScale, useApp } from "../state";
@@ -190,6 +191,13 @@ export function SettingsPage() {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const [tests, setTests] = useState<Record<string, TestState>>({});
+  const [storage, setStorage] = useState<StorageInfo | null>(null);
+  const [storageInput, setStorageInput] = useState("");
+  const [storageLoading, setStorageLoading] = useState(true);
+  const [storageError, setStorageError] = useState("");
+  const [storageSaving, setStorageSaving] = useState(false);
+  const [storageSaveError, setStorageSaveError] = useState("");
+  const [storageNotice, setStorageNotice] = useState("");
   const savedRef = useRef<Settings | null>(null);
   savedRef.current = settings;
 
@@ -218,6 +226,59 @@ export function SettingsPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const loadStorage = useCallback(async () => {
+    setStorageLoading(true);
+    setStorageError("");
+    try {
+      const info = await api.getStorage();
+      setStorage(info);
+      setStorageInput(info.data_dir ?? "");
+      setStorageSaveError("");
+      setStorageNotice("");
+    } catch (reason) {
+      setStorageError(errorMessage(reason, "加载数据目录配置失败"));
+    } finally {
+      setStorageLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStorage();
+  }, [loadStorage]);
+
+  const saveStorage = async () => {
+    if (!storage || storageSaving || storage.source === "env") return;
+    setStorageSaving(true);
+    setStorageSaveError("");
+    setStorageNotice("");
+    try {
+      const trimmed = storageInput.trim();
+      const result = await api.updateStorage(trimmed);
+      setStorage((previous) =>
+        previous
+          ? {
+              ...previous,
+              data_dir: result.data_dir,
+              resolved_path: result.resolved_path,
+              source: result.source,
+              config_path: result.config_path,
+              restart_required: result.restart_required,
+            }
+          : previous,
+      );
+      setStorageInput(result.data_dir ?? "");
+      setStorageNotice(
+        result.message && !result.message.includes("重启")
+          ? `已保存，重启后端后生效（${result.message}）`
+          : "已保存，重启后端后生效",
+      );
+    } catch (reason) {
+      setStorageSaveError(errorMessage(reason, "保存数据目录失败"));
+    } finally {
+      setStorageSaving(false);
+    }
+  };
 
   /* Live appearance preview while editing. */
   useEffect(() => {
@@ -461,6 +522,17 @@ export function SettingsPage() {
   const deletingUsedBy = deletingProvider
     ? rolesUsing(deletingProvider.id)
     : [];
+  const envLocked = storage?.source === "env";
+  const storageDirty = storage
+    ? storageInput.trim() !== (storage.data_dir ?? "")
+    : false;
+  const storageSourceLabel = !storage
+    ? "—"
+    : storage.source === "env"
+      ? "环境变量 MINI_COCHISE_DATA_DIR"
+      : storage.source === "config"
+        ? `配置文件 ${storage.config_path || "configs/storage.json"}`
+        : "默认路径";
 
   return (
     <div className="page settings-page">
@@ -515,6 +587,117 @@ export function SettingsPage() {
             <strong>{form.approval_default ? "需要审批" : "自动执行"}</strong>
           </div>
         </div>
+      </section>
+
+      {/* ------------------------- data directory ------------------------- */}
+      <section className="card settings-section" aria-labelledby="storage-title">
+        <div className="section-head">
+          <div>
+            <h2 id="storage-title">数据目录</h2>
+            <p className="card__sub">
+              项目、会话、报告、设置与资产数据库的存放根目录。解析顺序：环境变量
+              MINI_COCHISE_DATA_DIR &gt; 配置文件 data_dir &gt; 默认 logs；相对路径相对项目根目录解析，修改后重启后端生效。
+            </p>
+          </div>
+        </div>
+        {storageLoading ? (
+          <LoadingBlock label="正在读取数据目录配置…" />
+        ) : storageError ? (
+          <ErrorBlock
+            message={storageError}
+            onRetry={() => void loadStorage()}
+          />
+        ) : storage ? (
+          <>
+            <div className="info-grid info-grid--four">
+              <div>
+                <span>当前 data_dir</span>
+                <code>{storage.data_dir || "（默认）"}</code>
+              </div>
+              <div>
+                <span>解析后路径 resolved_path</span>
+                <code>{storage.resolved_path || "—"}</code>
+              </div>
+              <div>
+                <span>默认路径 default_path</span>
+                <code>{storage.default_path || "—"}</code>
+              </div>
+              <div>
+                <span>来源 source</span>
+                <strong>{storageSourceLabel}</strong>
+              </div>
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="storage-data-dir">
+                修改数据目录
+              </label>
+              <div className="input-with-action">
+                <input
+                  id="storage-data-dir"
+                  type="text"
+                  value={storageInput}
+                  onChange={(event) => {
+                    setStorageInput(event.target.value);
+                    setStorageSaveError("");
+                    setStorageNotice("");
+                  }}
+                  placeholder={`留空使用默认：${storage.default_path}`}
+                  disabled={envLocked || storageSaving}
+                  aria-describedby="storage-data-dir-hint"
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setStorageInput("");
+                    setStorageSaveError("");
+                    setStorageNotice("");
+                  }}
+                  disabled={envLocked || storageSaving || storageInput === ""}
+                >
+                  恢复默认
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => void saveStorage()}
+                  disabled={envLocked || storageSaving || !storageDirty}
+                  aria-busy={storageSaving}
+                >
+                  <Icon name={storageSaving ? "refresh" : "check"} size={18} />
+                  {storageSaving ? "正在保存…" : "保存数据目录"}
+                </button>
+              </div>
+              {envLocked ? (
+                <p className="field__hint" id="storage-data-dir-hint">
+                  当前由环境变量 <code>MINI_COCHISE_DATA_DIR</code>{" "}
+                  控制，输入框已锁定；请修改环境变量并重启后端。
+                </p>
+              ) : (
+                <p className="field__hint" id="storage-data-dir-hint">
+                  留空并保存表示恢复默认路径；保存后需重启后端才能生效。
+                  {storage.config_path ? (
+                    <>
+                      {" "}
+                      配置文件：<code>{storage.config_path}</code>
+                    </>
+                  ) : null}
+                </p>
+              )}
+            </div>
+            {storageSaveError ? (
+              <Feedback kind="error">{storageSaveError}</Feedback>
+            ) : null}
+            {storageNotice ? (
+              <Feedback kind="ok">{storageNotice}</Feedback>
+            ) : null}
+            {storage.restart_required && !storageNotice ? (
+              <Feedback kind="info">
+                已保存的数据目录配置与当前运行目录不一致：重启后端后切换到新目录。
+              </Feedback>
+            ) : null}
+          </>
+        ) : null}
       </section>
 
       {/* ------------------------- providers ------------------------- */}

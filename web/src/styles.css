@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Mini Cochise 0.5.0 — Console UI
+   Mini Cochise 0.6.0 — Console UI
    Dark, high-readability workspace: projects → bubble graph + IM-style agent chat.
    Base font 17px scaled by --font-scale (0.9 – 1.25), buttons ≥ 44px.
    ========================================================================== */
@@ -1589,6 +1589,9 @@ input[type="number"] {
 }
 
 .session-link__title {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2486,12 +2489,19 @@ input[type="number"] {
 .chat-head {
   display: flex;
   flex: 0 0 auto;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.55rem;
   padding: 0.8rem 1rem;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elev);
+}
+
+.chat-head__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
 }
 
 .chat-head__title {
@@ -4309,21 +4319,32 @@ input[type="number"] {
   top: 1rem;
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
+  gap: 0.5rem;
   max-height: calc(100vh - 2rem);
   overflow-y: auto;
   padding-right: 0.2rem;
 }
 
+.asset-list .search-box {
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.asset-list .search-box input {
+  min-height: 44px;
+}
+
 .asset-list__count {
   margin: 0;
   font-size: 0.86rem;
+  line-height: 1.4;
 }
 
 .asset-items {
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
+  gap: 0.4rem;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -4963,4 +4984,378 @@ input[type="number"] {
   .settings-savebar__actions .btn {
     flex: 1 1 auto;
   }
+}
+
+/* --------------------------------------------------------------------------
+   0.6.0 — session management menu, team collaboration, storage, tool actions
+   -------------------------------------------------------------------------- */
+
+/* Sidebar session rows */
+.session-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.session-row .session-link {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.session-row__menu {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  margin-top: 0.22rem;
+  opacity: 0.72;
+}
+
+.session-row__menu:hover,
+.session-row__menu[aria-expanded="true"] {
+  opacity: 1;
+}
+
+.session-row.is-archived .session-link,
+.session-row.is-archived .session-row__menu {
+  opacity: 0.5;
+}
+
+.session-link__pin {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+.session-archive-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  min-height: 40px;
+  margin-top: 0.35rem;
+  padding: 0.3rem 0.55rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 0.84rem;
+  cursor: pointer;
+  transition:
+    border-color 0.15s,
+    color 0.15s,
+    background 0.15s;
+}
+
+.session-archive-toggle:hover {
+  border-color: var(--accent);
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.session-list--archived {
+  margin-top: 0.35rem;
+}
+
+/* Floating session actions menu */
+.session-menu {
+  position: fixed;
+  z-index: 130;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  padding: 0.35rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.session-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  min-height: 40px;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.92rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-menu__item:hover:not(:disabled),
+.session-menu__item:focus-visible {
+  border-color: var(--border);
+  background: var(--panel-2);
+  outline: none;
+}
+
+.session-menu__item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.session-menu__item .icon {
+  color: var(--text-dim);
+}
+
+.session-menu__divider {
+  height: 1px;
+  margin: 0.22rem 0.2rem;
+  background: var(--border);
+}
+
+.session-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 1.4rem;
+  z-index: 160;
+  max-width: min(92vw, 34rem);
+  padding: 0.55rem 0.95rem;
+  transform: translateX(-50%);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.9rem;
+}
+
+.session-toast--error {
+  border-color: color-mix(in srgb, var(--bad) 55%, transparent);
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+.ws-header__session-title {
+  max-width: 24rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-header__menu {
+  flex: 0 0 auto;
+}
+
+/* Chat header controls (reasoning effort + team collaboration) */
+.chat-head__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.7rem;
+}
+
+.chat-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--text-dim);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.chat-control select {
+  width: auto;
+  min-width: 6.5rem;
+  min-height: 44px;
+  padding: 0.25rem 2rem 0.25rem 0.65rem;
+  font-size: 0.86rem;
+}
+
+.chat-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 44px;
+  padding: 0.25rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    border-color 0.15s,
+    background 0.15s,
+    color 0.15s;
+}
+
+.chat-toggle input {
+  width: 18px;
+  height: 18px;
+  min-height: auto;
+  margin: 0;
+}
+
+.chat-toggle.is-on {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.chat-toggle:has(input:disabled) {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.chat-control__saving {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.chat-control__error {
+  margin: 0;
+}
+
+.chat-control__notice {
+  margin: 0;
+  color: var(--ok);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.chat-head__team-badge {
+  margin-left: 0.45rem;
+  vertical-align: middle;
+  font-size: 0.7rem;
+}
+
+.pill--team {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--accent-soft);
+}
+
+/* Team collaboration cards in the chat timeline */
+.team-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.team-card--synthesis {
+  border-left-color: var(--ok);
+  background: color-mix(in srgb, var(--ok-soft) 45%, var(--panel-2));
+}
+
+.team-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.team-card__head h3 {
+  margin: 0;
+  font-size: 0.98rem;
+  line-height: 1.35;
+}
+
+.team-card__icon {
+  color: var(--accent);
+}
+
+.team-card--synthesis .team-card__icon {
+  color: var(--ok);
+}
+
+.team-card__sub {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 0.86rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.team-card__section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.team-card__label {
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.team-card__text {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.9rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.team-card__list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  margin: 0;
+  padding-left: 1.2rem;
+  color: var(--text);
+  font-size: 0.88rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* Tools page actions */
+.tool-info-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+  margin-top: 0.15rem;
+}
+
+.tool-info-card__actions .muted {
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.external-card__actions {
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.external-card__actions--stack {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.external-card__actions--stack .btn {
+  width: 100%;
+}
+
+/* Assets page: keep the search box compact inside the flex-column list */
+.assets-layout {
+  align-items: start;
+}
+
+.assets-page .page-head {
+  margin-bottom: 0.9rem;
+}
+
+.asset-list .search-box .icon {
+  top: 50%;
+  transform: translateY(-50%);
 }

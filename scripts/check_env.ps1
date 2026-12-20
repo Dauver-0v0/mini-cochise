@@ -244,8 +244,8 @@ if (Test-Path -LiteralPath $distIndex) {
 }
 
 # Optional port info for start.ps1
-$portText = Get-EnvValue "MINI_COCHISE_PORT" "8000"
-$port = 8000
+$portText = Get-EnvValue "MINI_COCHISE_PORT" "9167"
+$port = 9167
 if ($portText -match "^\d+$") {
     $port = [int]$portText
 }

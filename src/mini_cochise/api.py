@@ -45,7 +45,7 @@ from .lab import (
     VmLabEnvironment,
 )
 from .llm_client import LLMClient, LLMConfig
-from .models import Event, TargetSpec, TaskManifest, VerifierSpec
+from .models import Event, ReasoningEffort, TargetSpec, TaskManifest, VerifierSpec
 from .projects import ProjectError
 from .reporting import (
     build_final_message,
@@ -58,7 +58,13 @@ from .reporting import (
 from .run_config import RunConfig, RunConfigError
 from .sessions import SessionManager, SessionState
 from .session_store import SessionStore
-from .settings_store import ROLES, SettingsError, SettingsStore
+from .settings_store import (
+    BUILTIN_TOOL_NAMES,
+    ROLES,
+    SettingsError,
+    SettingsStore,
+)
+from . import storage_paths
 from .tasks import TASKS_DIR, ManifestError, load_task, load_tasks
 from .tools import TOOL_NAMES, ToolRegistry, is_url_in_scope
 from .tools.registry import (
@@ -72,9 +78,9 @@ from . import __version__
 SessionMode = Literal["mock", "live"]
 SessionStatus = Literal["pending", "running", "stopping", "completed", "failed", "stopped"]
 TERMINAL_STATUSES = {"completed", "failed", "stopped"}
-SESSION_LOG_DIR = PROJECT_ROOT / "logs" / "sessions"
-UI_SETTINGS_PATH = PROJECT_ROOT / "logs" / "ui_settings.json"
-ASSET_REGISTRY_PATH = PROJECT_ROOT / "logs" / "assets.sqlite3"
+SESSION_LOG_DIR = storage_paths.SESSION_LOG_DIR
+UI_SETTINGS_PATH = storage_paths.UI_SETTINGS_PATH
+ASSET_REGISTRY_PATH = storage_paths.ASSET_REGISTRY_PATH
 FRONTEND_DIST = PROJECT_ROOT / "web" / "dist"
 _THEMES = {"obsidian", "amber", "mint"}
 _TOKEN_RE = re.compile(r"\b(?:cmd|lfi|upl|audit|proof_db)_[0-9a-f]{8,}\b", re.I)
@@ -97,6 +103,38 @@ class CreateSessionRequest(BaseModel):
     project_id: str | None = None
     recon: bool | None = None
     recon_enabled: bool | None = None
+    title: str | None = None
+    team_enabled: bool | None = None
+    reasoning_effort: ReasoningEffort | None = None
+
+
+class SessionUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str | None = None
+    pinned: bool | None = None
+    archived: bool | None = None
+    team_enabled: bool | None = None
+    reasoning_effort: ReasoningEffort | None = None
+
+
+class ForkSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    title: str | None = None
+
+
+class ToolToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+
+
+class StorageUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    data_dir: str = ""
 
 
 class RoleAssignmentRequest(BaseModel):
@@ -116,6 +154,7 @@ class UpdateSettingsRequest(BaseModel):
     budgets: dict[str, int | float] | None = None
     font_scale: float | None = None
     approval_default: bool | None = None
+    disabled_builtin_tools: list[str] | None = None
 
 
 class ProjectCreateRequest(BaseModel):
@@ -271,7 +310,7 @@ def _log_files(manager: SessionManager | None = None) -> list[Path]:
     for directory in (
         PROJECT_ROOT / "logs" / "eval" / "formal",
         PROJECT_ROOT / "logs" / "eval" / "pilot",
-        PROJECT_ROOT / "logs" / "sessions",
+        SESSION_LOG_DIR,
     ):
         if directory.is_dir():
             files.extend(sorted(directory.glob("*.jsonl")))
@@ -596,6 +635,7 @@ def _settings(manager: SessionManager | None = None) -> dict[str, Any]:
             api_key_configured = False
         live_configured = bool(api_key_configured and all(models.values()))
     preferences = _load_ui_settings()
+    storage = storage_paths.storage_info()
     payload: dict[str, Any] = {
         "default_mode": default_mode,
         "models": models,
@@ -608,6 +648,12 @@ def _settings(manager: SessionManager | None = None) -> dict[str, Any]:
         "settings_source": _relative_path(UI_SETTINGS_PATH),
         "config_source": "configs/eval.yaml#run",
         "api_version": __version__,
+        "disabled_builtin_tools": (
+            store.disabled_builtin_tools() if store is not None else []
+        ),
+        "data_dir": storage["data_dir"],
+        "data_dir_resolved": storage["resolved_path"],
+        "data_dir_source": storage["source"],
     }
     if store is not None:
         public = store.public()
@@ -653,10 +699,13 @@ def _attacker_health() -> tuple[bool, str]:
     return False, detail[:160]
 
 
-def _tools() -> list[dict[str, Any]]:
+def _tools(manager: SessionManager | None = None) -> list[dict[str, Any]]:
     attacker_ready, attacker_detail = _attacker_health()
     workspace_ready = ATTACKER_WORKSPACE.exists()
     manifest_ready = (TASKS_DIR / "manifest.json").is_file()
+    disabled: set[str] = set()
+    if manager is not None:
+        disabled = set(manager.settings_store.disabled_builtin_tools())
     metadata = [
         (
             "run_shell",
@@ -696,7 +745,7 @@ def _tools() -> list[dict[str, Any]]:
             "name": name,
             "category": category,
             "description": description,
-            "enabled": name in TOOL_NAMES,
+            "enabled": name in TOOL_NAMES and name not in disabled,
             "timeout_s": timeout,
             "health": health,
             "health_detail": detail,
@@ -885,7 +934,7 @@ def _knowledge(query: str = "") -> dict[str, Any]:
     facts: list[dict[str, Any]] = []
     total = 0
     files = sorted(
-        PROJECT_ROOT.glob("logs/**/kb.json"),
+        storage_paths.DATA_DIR.glob("**/kb.json"),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     )
@@ -977,7 +1026,9 @@ def _asset_registry(manager: SessionManager | None = None) -> AssetRegistry:
 
 
 def _custom_task_from_request(
-    request: CreateSessionRequest, tool_service: GitHubToolService
+    request: CreateSessionRequest,
+    tool_service: GitHubToolService,
+    disabled_builtin_tools: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> TaskManifest:
     if request.mode != "live":
         raise ValueError("custom target sessions require mode=live")
@@ -1006,19 +1057,23 @@ def _custom_task_from_request(
     scope = list(dict.fromkeys(scope))
 
     builtins = ("run_shell", "read_file", "http_request")
+    disabled = {str(name) for name in (disabled_builtin_tools or ())}
+    available_builtins = [tool for tool in builtins if tool not in disabled]
     enabled_external = {
         tool.name for tool in tool_service.enabled_tools() if tool.name
     }
-    requested_tools = request.allowed_tools or list(builtins)
+    requested_tools = request.allowed_tools or list(available_builtins)
     allowed_tools: list[str] = []
     for tool in requested_tools:
         if tool in builtins or tool in enabled_external:
+            if tool in disabled:
+                continue
             if tool not in allowed_tools:
                 allowed_tools.append(tool)
     if not allowed_tools:
         raise ValueError(
-            "allowed_tools must contain at least one of "
-            "run_shell, read_file, http_request or an enabled external tool"
+            "allowed_tools must contain at least one enabled built-in tool "
+            "(run_shell, read_file, http_request) or an enabled external tool"
         )
 
     instructions = (request.instructions or "").strip() or (
@@ -1144,7 +1199,7 @@ def create_app(
             )
         lab = VmLabEnvironment(
             config,
-            logger=LabLog(PROJECT_ROOT / "logs" / "lab.jsonl"),
+            logger=LabLog(storage_paths.LAB_LOG_PATH),
         )
         try:
             status = lab.reset()
@@ -1184,7 +1239,11 @@ def create_app(
                         "scope": scope,
                     }
                 )
-                custom_task = _custom_task_from_request(merged, tool_svc)
+                custom_task = _custom_task_from_request(
+                    merged,
+                    tool_svc,
+                    disabled_builtin_tools=mgr.settings_store.disabled_builtin_tools(),
+                )
                 requested_recon = (
                     payload.recon
                     if payload.recon is not None
@@ -1205,6 +1264,8 @@ def create_app(
                     "max_steps": payload.max_steps,
                     "project_id": project["id"] if project else payload.project_id,
                     "recon": recon_enabled,
+                    "team_enabled": bool(payload.team_enabled),
+                    "reasoning_effort": payload.reasoning_effort or "auto",
                 }
                 state = mgr.create(
                     custom_task=custom_task,
@@ -1214,6 +1275,10 @@ def create_app(
                     request_meta=request_meta,
                     roe=(project.get("roe") if project else None),
                     recon_enabled=recon_enabled,
+                    instructions=instructions or None,
+                    title=payload.title,
+                    team_enabled=bool(payload.team_enabled),
+                    reasoning_effort=payload.reasoning_effort or "auto",
                 )
             else:
                 request_meta = {
@@ -1222,6 +1287,8 @@ def create_app(
                     "project_id": project["id"] if project else payload.project_id,
                     "instructions": instructions,
                     "scope": scope,
+                    "team_enabled": bool(payload.team_enabled),
+                    "reasoning_effort": payload.reasoning_effort or "auto",
                 }
                 state = mgr.create(
                     task_id=payload.task_id,
@@ -1229,6 +1296,10 @@ def create_app(
                     project=project,
                     request_meta=request_meta,
                     roe=(project.get("roe") if project else None),
+                    instructions=instructions or None,
+                    title=payload.title,
+                    team_enabled=bool(payload.team_enabled),
+                    reasoning_effort=payload.reasoning_effort or "auto",
                 )
         except ManifestError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1247,6 +1318,31 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
         return mgr.snapshot(state)
+
+    @app.patch("/api/sessions/{session_id}")
+    def patch_session(
+        session_id: str, request: SessionUpdateRequest
+    ) -> dict[str, Any]:
+        changes = request.model_dump(exclude_unset=True)
+        try:
+            state = mgr.update(session_id, changes)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return mgr.snapshot(state, include_events=False)
+
+    @app.post("/api/sessions/{session_id}/fork", status_code=201)
+    def fork_session(
+        session_id: str, request: ForkSessionRequest
+    ) -> dict[str, Any]:
+        try:
+            state = mgr.fork(session_id, request.content, request.title)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return mgr.snapshot(state, include_events=False)
 
     @app.post("/api/sessions/{session_id}/stop")
     def stop_session(session_id: str) -> dict[str, Any]:
@@ -1419,7 +1515,7 @@ def create_app(
     @app.get("/api/tools")
     def tools() -> dict[str, Any]:
         return {
-            "tools": _tools(),
+            "tools": _tools(mgr),
             "external_tools": [
                 manifest.model_dump(mode="json")
                 for manifest in tool_svc.list_tools()
@@ -1462,6 +1558,43 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return manifest.model_dump(mode="json")
+
+    @app.post("/api/tools/{tool_id}/toggle")
+    def toggle_tool(tool_id: str, request: ToolToggleRequest) -> dict[str, Any]:
+        if tool_id in BUILTIN_TOOL_NAMES:
+            try:
+                mgr.settings_store.set_builtin_tool_enabled(tool_id, request.enabled)
+            except (SettingsError, KeyError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"id": tool_id, "kind": "builtin", "enabled": request.enabled}
+        try:
+            if request.enabled:
+                manifest = tool_svc.enable(tool_id)
+            else:
+                manifest = tool_svc.disable(tool_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="tool not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "id": manifest.id,
+            "kind": "external",
+            "enabled": manifest.enabled,
+            "manifest": manifest.model_dump(mode="json"),
+        }
+
+    @app.delete("/api/tools/{tool_id}")
+    def delete_tool(tool_id: str) -> dict[str, Any]:
+        if tool_id in BUILTIN_TOOL_NAMES:
+            raise HTTPException(
+                status_code=400,
+                detail="builtin tools cannot be deleted; disable them with toggle instead",
+            )
+        try:
+            tool_svc.remove(tool_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="tool not found") from exc
+        return {"deleted": True}
 
     @app.get("/api/assets")
     def assets() -> dict[str, Any]:
@@ -1525,6 +1658,25 @@ def create_app(
     def settings() -> dict[str, Any]:
         return _settings(mgr)
 
+    @app.get("/api/storage")
+    def get_storage() -> dict[str, Any]:
+        return storage_paths.storage_info()
+
+    @app.put("/api/storage")
+    def update_storage(request: StorageUpdateRequest) -> dict[str, Any]:
+        try:
+            return storage_paths.update_storage_setting(request.data_dir)
+        except storage_paths.StorageError as exc:
+            if exc.code == "env_override":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "env_override: 环境变量 MINI_COCHISE_DATA_DIR 已覆盖数据目录，"
+                        "请修改或移除该环境变量后重启后端"
+                    ),
+                ) from exc
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+
     @app.put("/api/settings")
     def update_settings(request: UpdateSettingsRequest) -> dict[str, Any]:
         current = _load_ui_settings()
@@ -1551,6 +1703,8 @@ def create_app(
                 store.set_font_scale(request.font_scale)
             if request.approval_default is not None:
                 store.set_approval_default(request.approval_default)
+            if request.disabled_builtin_tools is not None:
+                store.set_disabled_builtin_tools(request.disabled_builtin_tools)
         except (SettingsError, ProjectError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _settings(mgr)

@@ -1,5 +1,5 @@
 param(
-    [int]$Port = 8000,
+    [int]$Port = 9167,
     [switch]$NoBrowser,
     [switch]$SkipBuild,
     [switch]$RequireLive

@@ -27,3 +27,4 @@ lab/target/proof_seed/proof_*_token
 lab/target/proof_seed/hashes.json
 tools_cache/
 /release/
+configs/storage.json

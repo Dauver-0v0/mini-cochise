@@ -505,7 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
             )
         if name == "serve":
             sub.add_argument("--host", default="127.0.0.1")
-            sub.add_argument("--port", type=int, default=8000)
+            sub.add_argument("--port", type=int, default=9167)
             sub.add_argument("--log-level", default="info")
         if name == "plan":
             sub.add_argument("--task", required=True, help="task id from tasks/manifest.json")

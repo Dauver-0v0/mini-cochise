@@ -1,16 +1,19 @@
-# Mini Cochise Agent 0.5.0
+# Mini Cochise Agent 0.6.0
 
-Windows 上的单机红队 Agent 工作台。0.5.0 把 0.4 的“目标表单 + 事件流”升级为
-**项目制工作区**：
+Windows 上的单机红队 Agent 工作台。默认打开 **http://127.0.0.1:9167/**。
 
-- 进入页面先选择 **新建项目 / 历史项目**，每个项目绑定目标、scope、指令与 RoE。
-- 全局左侧侧栏常驻，项目内可切换会话、报告、资产台账、历史记录、工具与设置。
-- 项目/会话工作区三栏：**资产气泡图（中间） + 聊天式 Agent 对话（右侧）**。
-- 气泡上可直接下命令（快捷动作或自定义指令），结果回到对话与图谱。
-- 设置页内管理 **多厂商模型供应商 / API Key / 角色模型分配 / 连接测试 / 预算 / 字号 / 主题**。
-- 确定性 recon、工具审批（Allow / Deny）、报告与人工复核、只读报告问答、跨会话项目记忆。
+0.6.0 在 0.5.0 的项目制工作区基础上补充：
 
-发布包包含 FastAPI、构建好的 React 前端、Planner/Executor、工具运行环境
+- 新建会话每次填写独立指令与标题，不再复制上一个会话；
+- 会话操作菜单：置顶、重命名、分叉、复制会话 ID / 链接、在其他应用打开、归档；
+- 对话头部可选推理等级（自动 / 低 / 中 / 高），会话级持久化；
+- 智能体团队协作：Scout / Pentester / Reviewer 三专家并行会诊，结果进入规划上下文；
+- 设置页可查看并修改数据目录（重启后端生效，支持环境变量覆盖）；
+- 工具管理：内置工具启停、外部工具停用与删除；
+- 资产台账搜索区排版收紧；
+- 默认工作台端口改为 **9167**。
+
+发布包包含 FastAPI、构建好的 React 前端、Planner/Executor、团队协作、工具运行环境
 （attacker 容器）、任务与配置；**不包含 VM 靶场、DVWA、Audit API、proof seed、
 历史日志、模型密钥或任何目标镜像**。目标在页面里指定，请只对授权目标使用。
 
@@ -27,25 +30,23 @@ Windows 上的单机红队 Agent 工作台。0.5.0 把 0.4 的“目标表单 + 
 ## 启动（无需预先写 API Key）
 
 ```powershell
-Expand-Archive .\mini-cochise-0.5.0-windows.zip -DestinationPath .\mini-cochise-0.5.0
-Set-Location .\mini-cochise-0.5.0
+Expand-Archive .\mini-cochise-0.6.0-windows.zip -DestinationPath .\mini-cochise-0.6.0
+Set-Location .\mini-cochise-0.6.0
 powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
 ```
 
-`start-agent.ps1` 检查 Docker、启动 `mini-attacker`、启动 FastAPI 并托管前端，
-打开 `http://127.0.0.1:8000/`。首次启动不要求 `.env` 里已有模型 Key。
+默认端口 `9167`，可用 `-Port 9177` 改端口。`start-agent.ps1` 检查 Docker、
+启动 `mini-attacker`、启动 FastAPI 并托管前端，打开 `http://127.0.0.1:9167/`。
+首次启动不要求 `.env` 里已有模型 Key。
 
 ### 首次配置模型
 
 1. 打开页面左下角 **设置**。
-2. 在 **模型供应商** 点击 **新增供应商**：
-   - 名称（如 DeepSeek / OpenRouter / 本地 Ollama）
-   - Base URL（OpenAI 兼容接口，例如 `https://api.deepseek.com/v1`）
-   - API Key（只写不读；保存后只显示末 4 位）
-   - 模型列表（每行一个）与默认模型
-   - API 风格：OpenAI 兼容或 LiteLLM
-3. 点击 **测试连接** 确认可用，再在 **角色分配** 为 Planner / Executor /
-   Compressor 选择供应商与模型（可以来自不同厂商）。
+2. 在 **模型供应商** 点击 **新增供应商**：名称、Base URL（OpenAI 兼容接口，
+   例如 `https://api.deepseek.com/v1`）、API Key（只写不读）、模型列表、默认模型、
+   API 风格（OpenAI 兼容 / LiteLLM）。
+3. **测试连接** 确认可用，再在 **角色分配** 为 Planner / Executor / Compressor
+   选择供应商与模型（可以来自不同厂商）。
 4. 点击底部 **保存设置**。之后启动/续跑会话立即使用所选配置。
 
 `.env` 仍可作为回退配置（`PLANNER_MODEL` / `EXECUTOR_MODEL` /
@@ -53,42 +54,60 @@ powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
 
 ## 使用
 
-1. 打开 `http://127.0.0.1:8000/`，在 **工作区 · Projects** 选择历史项目，或在
-   右侧 **新建项目** 填写：项目名称、目标 URL、scope（每行一个）、检测指令、
+1. 打开 `http://127.0.0.1:9167/`，在 **工作区 · Projects** 选择历史项目，或
+   在右侧 **新建项目** 填写：项目名称、目标 URL、scope（每行一个）、检测指令、
    是否开启工具审批。
-2. 创建后进入项目工作区；点击 **新建会话 / 开始第一次检测** 启动实时（live）会话。
+2. 进入项目工作区后点击 **新建会话**。弹窗中填写：
+   - 会话标题（可选）
+   - 首条检测指令（必填；每次空白，不复用上一个会话）
+   - 推理等级：自动 / 低 / 中 / 高
+   - 是否启用智能体团队协作
 3. 中间气泡图展示项目检测到的资产、主机、端口、服务、端点、发现、证据与知识节点：
    - 点击气泡查看详情与证据；滚轮缩放、拖拽平移、复位、重新布局
-   - 顶部可按类型过滤、搜索；大项目默认聚焦攻击面节点（证据/知识可通过“全部类型”打开）
-   - 选中气泡后可在浮层中 **直接输入命令** 或点击快捷命令，发送给右侧 Agent
+   - 顶部可按类型过滤、搜索；大项目默认聚焦攻击面节点（“全部类型”可展开证据/知识）
+   - 选中气泡后可在浮层中 **直接输入命令** 或点击快捷命令发给右侧 Agent
 4. 右侧 **Agent 对话** 是聊天式时间线：用户消息、Agent 最终回复、可折叠工具卡、
-   recon 事件、审批卡；底部输入框 Enter 发送、Shift+Enter 换行。运行中发送会排队，
-   终态发送会自动创建续跑会话并切换到新会话。
-5. 项目开启工具审批时，Agent 执行 `run_shell` 等确认工具前会在对话里显示
-   **允许执行 / 拒绝** 卡片；确认前不会执行该工具。
-6. 会话结束后点击顶部 **报告**：查看摘要/统计/发现/Markdown 正文，下载
-   `report.md`，填写人工复核（待复核/已确认/误报/需复测 + 备注 + 标签），以及
-   向报告只读提问。
-7. 项目设置（工作区顶部 **项目设置**）可修改名称、目标、scope、指令、RoE
-   （确认工具列表与备注）以及跨会话记忆；会话结束时自动写入项目记忆。
+   Recon 事件、团队卡片、审批卡；底部输入框 Enter 发送、Shift+Enter 换行。
+   运行中发送会排队，终态发送会自动创建续跑会话并切换到新会话。
+5. 侧栏每个会话条目和顶栏当前会话都有 **⋯ 会话操作菜单**：
+   置顶 / 取消置顶、重命名、分叉（输入分叉后的首条指令）、复制会话 ID、
+   复制会话链接、在其他应用打开（系统分享或新窗口）、归档 / 取消归档。
+   归档会话默认隐藏，侧栏有“显示归档”开关。
+6. 对话头部可选择 **推理等级** 与 **团队协作** 开关并保存到当前会话。
+   团队协作开启时，custom live 会话在 Recon 后、第一轮 Planner 前并行运行
+   Scout / Pentester / Reviewer 三个专家，综合建议写入 KB 与 Planner 上下文，
+   并在对话中显示团队卡片。
+7. 项目开启工具审批时，Agent 执行 `run_shell` 等确认工具前会在对话里显示
+   **允许执行 / Deny** 卡片；确认前不会执行该工具。
+8. 会话结束后点击顶部 **报告**：查看摘要/统计/发现/Markdown 正文，下载
+   `report.md`，填写人工复核，以及向报告只读提问。
+9. **工具管理** 页面可对内置工具执行停用/启用，对外部工具停用或删除
+   （删除为二次确认，会清理注册与缓存）。
 
-开放式检测没有固定 proof verifier：Agent 自然收尾（`agent_finished`）或预算
-结束后显示“检测完成/检测结束”，`success` 字段保持 false；正式 P01–P12 任务
-才可能出现 `verifier_accepted`。所有结果以 JSONL 事件为准。
+## 数据目录与自行设置
 
-## 数据与持久化
-
-运行数据位于 `logs/workspace/`（不随发布包分发，不进入 Git）：
+默认数据根目录是 `logs/`（相对项目目录）：
 
 ```text
-logs/workspace/projects/    项目、RoE、跨会话记忆
-logs/workspace/sessions/    会话元数据、聊天、审批、复核
-logs/workspace/settings.json / secrets.json
-logs/sessions/              JSONL 事件日志
-logs/workspace/reports/     生成的报告
+logs/workspace/projects/{project-id}.json    项目配置、RoE、跨会话记忆
+logs/workspace/sessions/{session-id}.json    会话元数据、聊天、审批、复核、标题/置顶/归档
+logs/workspace/reports/                      生成的报告
+logs/workspace/settings.json                 非密钥设置、禁用内置工具列表
+logs/workspace/secrets.json                  供应商 API Key（只写不读）
+logs/sessions/{session-id}.jsonl             原始事件日志
+logs/sessions/{session-id}/kb.json           Knowledge Base 与压缩状态
+logs/assets.sqlite3                          资产台账 SQLite
+logs/ui_settings.json                        主题/缓存偏好
 ```
 
-服务重启后历史项目与会话仍可查看；运行中的会话在重启时会被标记为中断。
+数据根目录的解析顺序：
+
+1. 环境变量 `MINI_COCHISE_DATA_DIR`（优先级最高）
+2. 配置文件 `configs/storage.json` 的 `data_dir`
+3. 默认 `<项目目录>/logs`
+
+可在 **设置 → 数据目录** 修改并保存（留空恢复默认），保存后需重启后端生效。
+`MINI_COCHISE_DATA_DIR` 存在时设置页输入框锁定为只读。旧目录中的已有数据不会自动迁移。
 
 ## 包内容
 
@@ -111,21 +130,25 @@ docs/                调研、接口契约、计划与发布说明
 
 - `Docker engine is not available`：启动 Docker Desktop 后重试。
 - `Attacker container` 不运行：`docker compose -f lab/attacker.compose.yml up -d`。
-- 页面提示“服务离线”：检查 `logs/server.err.log`，并确认 8000 端口没有被占用。
-- 新建项目后直接跳转或会话创建 400：目标 URL 必须是 `http://` 或 `https://`，
-  且 scope 覆盖该目标；带目标的项目固定使用实时（live）模式。
+- 页面提示“服务离线”：检查 `logs/server.err.log`，并确认 9167 端口没有被占用。
+- 端口冲突：`scripts/start-agent.ps1 -Port 9177`。
+- 新建会话提交失败：首条检测指令必填；目标 URL 必须是 `http://` 或 `https://`，
+  且 scope 覆盖该目标。
 - 目标连接超时：从 attacker 容器验证：
   `docker exec mini-attacker curl -I http://TARGET/`。
 - 模型报错：进入 **设置 → 模型供应商** 测试连接，检查 Base URL、Key、模型名与代理。
-  密钥不会回显。编辑供应商时 API Key 留空表示保持原密钥不变。
-- 工具审批卡住：点击允许或拒绝；停止会话也会解除等待。
+- 工具审批卡住：点击允许或不允许；停止会话也会解除等待。
+- 修改数据目录后数据没变：重启后端；确认没有设置 `MINI_COCHISE_DATA_DIR`。
 
 ## 版本
 
+`0.6.0`：独立新建会话弹窗、会话操作菜单（置顶/重命名/分叉/复制 ID/复制链接/
+其他应用打开/归档）、推理等级、三专家智能体团队协作、数据目录配置、工具启停/删除、
+资产页搜索区修复、默认端口 9167。
+
 `0.5.0`：项目/历史项目工作区、持久侧栏、聊天式 Agent 对话、资产气泡图与气泡命令、
 设置内多厂商模型/API 管理、确定性 recon、工具审批/RoE、报告与人工复核、只读报告
-问答、跨会话项目记忆、会话续跑与历史持久化。架构与调研见 `docs/research-0.5.0-benchmark.md`
-和 `docs/0.5.0-api-contract.md`。
+问答、跨会话项目记忆、会话续跑与历史持久化。
 
 `0.4.0`：可配置目标、实时 Agent 会话、真实工具调用、FastAPI 单端口前端、资产台账、
 工具管理和自定义目标执行。

@@ -23,8 +23,10 @@ from .logger import EventLogger
 from .models import Event, StrictModel, TaskManifest
 from .planner import Planner, PlannerBudget, PlannerResult
 from .run_config import RunConfig
+from . import storage_paths
 from .storage import redact_text, redact_value
 from .tasks import TASKS_DIR, ManifestError
+from .team import TeamOutcome, run_team_consultation
 from .tools import ToolRegistry
 from .verifier import verify
 
@@ -107,6 +109,7 @@ class Controller:
         operator_message_source: Callable[[], list[dict[str, Any]]] | None = None,
         chat_history: list[dict[str, Any]] | None = None,
         recon_enabled: bool = False,
+        team_enabled: bool = False,
     ) -> None:
         self.task = task
         self.config = config
@@ -142,6 +145,8 @@ class Controller:
         self.operator_message_source = operator_message_source
         self.chat_history = list(chat_history or [])
         self.recon_enabled = recon_enabled
+        self.team_enabled = bool(team_enabled)
+        self.team_briefing: dict[str, Any] | None = None
         self._verified_candidates: set[str] = set()
         self._call_counts: dict[str, int] = {}
         self._attempt_cursor = 0
@@ -190,6 +195,8 @@ class Controller:
             context["operator_messages"] = operator_messages
         if self.chat_history:
             context["chat_history"] = self.chat_history[-10:]
+        if self.team_briefing is not None:
+            context["team_briefing"] = self.team_briefing
         return context
 
     def _drain_operator_messages(self) -> None:
@@ -299,6 +306,23 @@ class Controller:
         return estimate_tokens(
             json.dumps(self._planner_context(), ensure_ascii=False, default=str)
         )
+
+    def _run_team(self) -> TeamOutcome:
+        """Run the parallel expert consultation before the first Planner round."""
+
+        context = self._planner_context()
+        outcome = run_team_consultation(
+            client=self.client,
+            logger=self.logger,
+            task=self.task,
+            context=context,
+            kb=self.kb,
+        )
+        self.budget.add_usage(outcome.usage)
+        if outcome.briefing is not None:
+            self.team_briefing = outcome.briefing
+            self._persist()
+        return outcome
 
     def _persist(self) -> None:
         if self.run_dir is None:
@@ -444,6 +468,27 @@ class Controller:
                 self._run_recon()
             except Exception:
                 pass
+        if (
+            self.team_enabled
+            and self.task.category == CUSTOM_TASK_CATEGORY
+            and not (self.stop_event is not None and self.stop_event.is_set())
+        ):
+            try:
+                self._run_team()
+            except Exception as exc:  # noqa: BLE001 - team failure must not abort the run
+                self.logger.emit(
+                    "team_synthesis",
+                    agent="team",
+                    result_summary=json.dumps(
+                        {
+                            "members": [],
+                            "errors": {"team": redact_text(str(exc))[:300]},
+                            "prioritized_actions": [],
+                            "evidence_gaps": [],
+                        },
+                        ensure_ascii=False,
+                    )[:500],
+                )
         success = False
         stop_reason = "max_planner_rounds"
         summary = "planner round limit reached"
@@ -637,12 +682,13 @@ def run_task(
     operator_message_source: Callable[[], list[dict[str, Any]]] | None = None,
     chat_history: list[dict[str, Any]] | None = None,
     recon_enabled: bool = False,
+    team_enabled: bool = False,
 ) -> RunReport:
     run_id = run_id or make_run_id()
     log_path = (
         Path(log_file)
         if log_file is not None
-        else PROJECT_ROOT / "logs" / f"{run_id}.jsonl"
+        else storage_paths.DATA_DIR / f"{run_id}.jsonl"
     )
     logger = event_logger or EventLogger(log_path, run_id, task.id, on_event=on_event)
     kb = KnowledgeBase(run_id=run_id, task_id=task.id)
@@ -671,5 +717,6 @@ def run_task(
         operator_message_source=operator_message_source,
         chat_history=chat_history,
         recon_enabled=recon_enabled,
+        team_enabled=team_enabled,
     )
     return controller.run()

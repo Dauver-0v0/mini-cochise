@@ -10,6 +10,7 @@ import {
   type OnboardingJob,
   type ToolInfo,
 } from "../api";
+import { Modal } from "../components/Modal";
 import {
   EmptyBlock,
   ErrorBlock,
@@ -162,6 +163,11 @@ export function ToolsPage() {
   const [starting, setStarting] = useState(false);
   const [enablingId, setEnablingId] = useState("");
   const [retrying, setRetrying] = useState(false);
+  const [togglingId, setTogglingId] = useState("");
+  const [actionNotice, setActionNotice] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<ExternalTool | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
 
   const refresh = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -238,6 +244,7 @@ export function ToolsPage() {
     if (enablingId) return;
     setEnablingId(toolId);
     setToolError("");
+    setActionNotice("");
     try {
       await api.enableTool(toolId);
       await refresh(true);
@@ -248,6 +255,7 @@ export function ToolsPage() {
           /* keep the last known job snapshot */
         }
       }
+      setActionNotice("工具已启用，Planner 可见工具已刷新。");
     } catch (reason) {
       setToolError(errorMessage(reason, "启用工具失败"));
     } finally {
@@ -266,6 +274,58 @@ export function ToolsPage() {
       setToolError(errorMessage(reason, "重试接入失败"));
     } finally {
       setRetrying(false);
+    }
+  };
+
+  const toggleTool = async (toolId: string, enabled: boolean, label: string) => {
+    if (togglingId) return;
+    setTogglingId(toolId);
+    setToolError("");
+    setActionNotice("");
+    try {
+      await api.toggleTool(toolId, enabled);
+      await refresh(true);
+      if (job) {
+        try {
+          setJob(await api.getOnboarding(job.id));
+        } catch {
+          /* keep the last known job snapshot */
+        }
+      }
+      setActionNotice(
+        `已${enabled ? "启用" : "停用"}「${label}」，工具列表与 Planner 可见工具已刷新。`,
+      );
+    } catch (reason) {
+      setToolError(errorMessage(reason, `${enabled ? "启用" : "停用"}工具失败`));
+    } finally {
+      setTogglingId("");
+    }
+  };
+
+  const confirmDeleteTool = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      const removed = deleteTarget;
+      await api.deleteTool(removed.id);
+      setDeleteTarget(null);
+      setToolError("");
+      await refresh(true);
+      if (job) {
+        try {
+          setJob(await api.getOnboarding(job.id));
+        } catch {
+          /* keep the last known job snapshot */
+        }
+      }
+      setActionNotice(
+        `已删除外部工具「${removed.name}」，工具列表与 Planner 可见工具已刷新。`,
+      );
+    } catch (reason) {
+      setDeleteError(errorMessage(reason, "删除外部工具失败"));
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -293,6 +353,7 @@ export function ToolsPage() {
       </header>
 
       {toolError ? <Feedback kind="error">{toolError}</Feedback> : null}
+      {actionNotice ? <Feedback kind="ok">{actionNotice}</Feedback> : null}
 
       <section className="card tools-section" aria-labelledby="github-title">
         <div className="section-head">
@@ -389,6 +450,40 @@ export function ToolsPage() {
                         </span>
                         <span>来源：{tool.source || "—"}</span>
                       </div>
+                      <div className="tool-info-card__actions">
+                        <button
+                          type="button"
+                          className={`btn btn--sm ${
+                            tool.enabled ? "btn--warn" : "btn--primary"
+                          }`}
+                          onClick={() =>
+                            void toggleTool(tool.name, !tool.enabled, tool.name)
+                          }
+                          disabled={togglingId === tool.name}
+                          aria-busy={togglingId === tool.name}
+                        >
+                          <Icon
+                            name={
+                              togglingId === tool.name
+                                ? "refresh"
+                                : tool.enabled
+                                  ? "close"
+                                  : "check"
+                            }
+                            size={16}
+                          />
+                          {togglingId === tool.name
+                            ? "正在保存…"
+                            : tool.enabled
+                              ? "停用"
+                              : "启用"}
+                        </button>
+                        <span className="muted">
+                          {tool.enabled
+                            ? "已启用，新 custom 会话会将此工具列入允许工具。"
+                            : "已停用，不会进入新会话的允许工具列表。"}
+                        </span>
+                      </div>
                     </li>
                   );
                 })}
@@ -471,7 +566,7 @@ export function ToolsPage() {
                         </p>
                       ) : null}
                     </div>
-                    <div className="external-card__actions">
+                    <div className="external-card__actions external-card__actions--stack">
                       {tool.ready_to_enable && !tool.enabled ? (
                         <button
                           type="button"
@@ -483,13 +578,39 @@ export function ToolsPage() {
                           <Icon name="check" size={18} />
                           {enablingId === tool.id ? "正在启用…" : "启用工具"}
                         </button>
+                      ) : tool.enabled ? (
+                        <button
+                          type="button"
+                          className="btn btn--warn"
+                          onClick={() =>
+                            void toggleTool(tool.id, false, tool.name)
+                          }
+                          disabled={togglingId === tool.id}
+                          aria-busy={togglingId === tool.id}
+                        >
+                          <Icon
+                            name={togglingId === tool.id ? "refresh" : "close"}
+                            size={18}
+                          />
+                          {togglingId === tool.id ? "正在停用…" : "停用"}
+                        </button>
                       ) : (
                         <span className="muted">
-                          {tool.enabled
-                            ? "工具已启用，Planner 可按需调用。"
-                            : "通过健康检查并满足启用条件后可在此启用。"}
+                          通过健康检查并满足启用条件后可在此启用。
                         </span>
                       )}
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--danger"
+                        onClick={() => {
+                          setDeleteError("");
+                          setDeleteTarget(tool);
+                        }}
+                        disabled={togglingId === tool.id || enablingId === tool.id}
+                      >
+                        <Icon name="trash" size={18} />
+                        删除
+                      </button>
                     </div>
                   </li>
                 ))}
@@ -521,6 +642,50 @@ export function ToolsPage() {
           </section>
         </>
       )}
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        title="删除外部工具"
+        subtitle={deleteTarget?.name}
+        size="sm"
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setDeleteTarget(null)}
+              disabled={deleting}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn--danger-solid"
+              onClick={() => void confirmDeleteTool()}
+              disabled={deleting}
+              aria-busy={deleting}
+            >
+              {deleting ? "正在删除…" : "确认删除"}
+            </button>
+          </>
+        }
+      >
+        <p>
+          确认删除外部工具 <strong>「{deleteTarget?.name}」</strong> 吗？
+        </p>
+        <p className="muted">
+          将删除该工具的注册记录与本地缓存文件（{deleteTarget?.clone_path || "缓存目录"}
+          ），并从 Planner 与 Executor 工具列表中移除，删除后不可恢复。
+        </p>
+        {deleteError ? (
+          <p className="form-error" role="alert">
+            {deleteError}
+          </p>
+        ) : null}
+      </Modal>
     </div>
   );
 }

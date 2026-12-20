@@ -14,7 +14,9 @@ import {
   type ApiEvent,
   type ApprovalItem,
   type ChatMessage,
+  type ReasoningEffort,
   type SessionRecord,
+  type SessionPatch,
   type SseState,
 } from "../api";
 import { ApprovalCard } from "./ApprovalCard";
@@ -43,6 +45,7 @@ export interface ChatPanelProps {
   ) => Promise<void>;
   onFollowUp: (next: SessionRecord) => void;
   onRefresh: () => void;
+  onSessionUpdated?: (next: SessionRecord) => void;
 }
 
 const EVENT_LABELS: Record<string, string> = {
@@ -63,6 +66,9 @@ const EVENT_LABELS: Record<string, string> = {
   approval_decision: "审批决定",
   operator_message: "处理操作员消息",
   assistant_message: "Agent 回复",
+  team_start: "团队会诊开始",
+  team_result: "团队专家结果",
+  team_synthesis: "综合会诊",
 };
 
 const CONN_LABELS: Record<SseState, string> = {
@@ -82,10 +88,24 @@ interface ToolItemData {
   state: ToolState;
 }
 
+interface TeamMemberInfo {
+  role: string;
+  note?: string;
+}
+
+interface TeamItemData {
+  variant: "start" | "result" | "synthesis";
+  role?: string;
+  args?: string;
+  result?: string;
+  members?: TeamMemberInfo[];
+}
+
 type TimelineItem =
   | { key: string; kind: "message"; ts: number; order: number; message: ChatMessage }
   | { key: string; kind: "tool"; ts: number; order: number; tool: ToolItemData }
   | { key: string; kind: "approval"; ts: number; order: number; approval: ApprovalItem }
+  | { key: string; kind: "team"; ts: number; order: number; team: TeamItemData }
   | {
       key: string;
       kind: "system";
@@ -117,6 +137,197 @@ function looksLikeFailure(text?: string | null): boolean {
     value.includes('"success":false') ||
     value.includes('"success": false')
   );
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseMaybeJson(text?: string | null): unknown | null {
+  const raw = (text ?? "").trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function stringifyValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    return value.map(stringifyValue).filter(Boolean).join("；");
+  }
+  const record = asRecord(value);
+  if (record) {
+    for (const key of [
+      "text",
+      "title",
+      "summary",
+      "description",
+      "detail",
+      "content",
+      "name",
+      "value",
+      "message",
+      "action",
+    ]) {
+      if (key in record) {
+        const text = stringifyValue(record[key]);
+        if (text) return text;
+      }
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+function toStringList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map(stringifyValue).filter(Boolean);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  const text = stringifyValue(value);
+  return text ? [text] : [];
+}
+
+function teamRoleLabel(role?: string | null): string {
+  const value = (role ?? "").trim();
+  const key = value.toLowerCase();
+  if (key === "scout") return "Scout · 侦察面";
+  if (key === "pentester") return "Pentester · 利用与漏洞假设";
+  if (key === "reviewer") return "Reviewer · 证据与风险复核";
+  return value || "团队成员";
+}
+
+function parseTeamMembers(raw?: string | null): TeamMemberInfo[] {
+  const parsed = parseMaybeJson(raw);
+  const record = asRecord(parsed);
+  const list: unknown[] = record && Array.isArray(record.members)
+    ? record.members
+    : Array.isArray(parsed)
+      ? parsed
+      : typeof parsed === "string"
+        ? [parsed]
+        : [];
+  const members: TeamMemberInfo[] = [];
+  for (const item of list) {
+    if (typeof item === "string") {
+      members.push({ role: teamRoleLabel(item) });
+      continue;
+    }
+    const entry = asRecord(item);
+    if (!entry) continue;
+    const role = String(entry.role ?? entry.id ?? entry.name ?? "").trim();
+    if (!role) continue;
+    const note = stringifyValue(
+      entry.focus ?? entry.description ?? entry.scope ?? entry.mission ?? "",
+    );
+    members.push({ role: teamRoleLabel(role), note: note || undefined });
+  }
+  return members;
+}
+
+interface TeamSummaryData {
+  assessment: string;
+  findings: string[];
+  actions: string[];
+  gaps: string[];
+  extras: Array<{ label: string; text: string }>;
+}
+
+const TEAM_FIELD_LABELS: Record<string, string> = {
+  role: "角色",
+  members: "成员",
+  failed_members: "失败成员",
+  errors: "成员错误",
+  assessments: "各角色评估",
+  prioritized_actions: "优先级建议",
+  recommended_actions: "建议行动",
+  evidence_gaps: "证据缺口",
+  findings: "发现",
+  assessment: "评估摘要",
+  summary: "综合摘要",
+  error: "错误",
+};
+
+function stringifyTeamEntry(value: unknown): string {
+  const record = asRecord(value);
+  if (record) {
+    return Object.entries(record)
+      .map(([key, item]) => {
+        const text = stringifyValue(item);
+        if (!text) return "";
+        return `${teamRoleLabel(key)}：${text}`;
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (Array.isArray(value)) {
+    return value.map(stringifyValue).filter(Boolean).join("、");
+  }
+  return stringifyValue(value);
+}
+
+function parseTeamSummary(raw?: string | null): TeamSummaryData {
+  const text = (raw ?? "").trim();
+  const parsed = parseMaybeJson(text);
+  const record = asRecord(parsed);
+  if (!record) {
+    return { assessment: text, findings: [], actions: [], gaps: [], extras: [] };
+  }
+  const used = new Set<string>();
+  const pick = (...keys: string[]): unknown => {
+    for (const key of keys) {
+      if (key in record) {
+        used.add(key);
+        return record[key];
+      }
+    }
+    return undefined;
+  };
+  const assessment = stringifyValue(
+    pick("assessment", "summary", "overview", "synthesis", "conclusion", "recommendation"),
+  );
+  const findings = toStringList(pick("findings", "observations"));
+  const actions = toStringList(
+    pick(
+      "recommended_actions",
+      "recommendations",
+      "prioritized_actions",
+      "priorities",
+      "actions",
+      "next_steps",
+    ),
+  );
+  const gaps = toStringList(pick("evidence_gaps", "gaps"));
+  const extras: Array<{ label: string; text: string }> = [];
+  for (const [key, value] of Object.entries(record)) {
+    if (used.has(key)) continue;
+    if (key === "role") continue;
+    const rendered =
+      key === "members" && Array.isArray(value)
+        ? value
+            .map((item) => teamRoleLabel(stringifyValue(item)))
+            .filter(Boolean)
+            .join("、")
+        : stringifyTeamEntry(value);
+    if (rendered) {
+      extras.push({ label: TEAM_FIELD_LABELS[key] ?? key, text: rendered });
+    }
+  }
+  return { assessment, findings, actions, gaps, extras };
 }
 
 function describeRunEnd(event: ApiEvent): string {
@@ -266,6 +477,43 @@ function buildTimeline(
         label: "运行结束",
         text: describeRunEnd(event),
       });
+    } else if (event.event === "team_start") {
+      items.push({
+        key: `team-start-${event.id ?? index}`,
+        kind: "team",
+        ts: parseTs(event.ts),
+        order: order++,
+        team: {
+          variant: "start",
+          args: event.args_summary ?? "",
+          members: parseTeamMembers(event.result_summary),
+        },
+      });
+    } else if (event.event === "team_result") {
+      items.push({
+        key: `team-result-${event.id ?? index}`,
+        kind: "team",
+        ts: parseTs(event.ts),
+        order: order++,
+        team: {
+          variant: "result",
+          role: event.tool ?? undefined,
+          args: event.args_summary ?? "",
+          result: event.result_summary ?? "",
+        },
+      });
+    } else if (event.event === "team_synthesis") {
+      items.push({
+        key: `team-synthesis-${event.id ?? index}`,
+        kind: "team",
+        ts: parseTs(event.ts),
+        order: order++,
+        team: {
+          variant: "synthesis",
+          args: event.args_summary ?? "",
+          result: event.result_summary ?? "",
+        },
+      });
     }
   }
 
@@ -359,6 +607,122 @@ function ToolCallCard({ tool }: { tool: ToolItemData }) {
   );
 }
 
+function TeamCard({ team }: { team: TeamItemData }) {
+  if (team.variant === "start") {
+    return (
+      <section className="team-card team-card--start" aria-label="团队会诊开始">
+        <div className="team-card__head">
+          <Icon name="team" size={18} className="team-card__icon" />
+          <h3>团队会诊开始</h3>
+          <span className="pill pill--accent">Scout / Pentester / Reviewer</span>
+        </div>
+        {team.args ? <p className="team-card__sub">{team.args}</p> : null}
+        {team.members && team.members.length ? (
+          <div className="chips chips--tight">
+            {team.members.map((member, index) => (
+              <span
+                className="chip"
+                key={`${member.role}-${index}`}
+                title={member.note}
+              >
+                {member.role}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <div className="chips chips--tight">
+            {["Scout · 侦察面", "Pentester · 利用与漏洞假设", "Reviewer · 证据与风险复核"].map(
+              (role) => (
+                <span className="chip" key={role}>
+                  {role}
+                </span>
+              ),
+            )}
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const isSynthesis = team.variant === "synthesis";
+  const title = isSynthesis ? "综合会诊" : teamRoleLabel(team.role);
+  const summary = parseTeamSummary(team.result);
+  const empty =
+    !summary.assessment &&
+    summary.findings.length === 0 &&
+    summary.actions.length === 0 &&
+    summary.gaps.length === 0 &&
+    summary.extras.length === 0;
+
+  return (
+    <section
+      className={`team-card team-card--${team.variant}`}
+      aria-label={title}
+    >
+      <div className="team-card__head">
+        <Icon name="team" size={18} className="team-card__icon" />
+        <h3>{title}</h3>
+        <span className={`pill ${isSynthesis ? "pill--ok" : "pill--accent"}`}>
+          {isSynthesis ? "综合建议" : "专家角色"}
+        </span>
+      </div>
+      {summary.assessment ? (
+        <div className="team-card__section">
+          <span className="team-card__label">
+            {isSynthesis ? "综合摘要" : "评估摘要"}
+          </span>
+          <p className="team-card__text">{summary.assessment}</p>
+        </div>
+      ) : null}
+      {summary.findings.length ? (
+        <div className="team-card__section">
+          <span className="team-card__label">发现</span>
+          <ul className="team-card__list">
+            {summary.findings.map((item, index) => (
+              <li key={`finding-${index}`}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {summary.actions.length ? (
+        <div className="team-card__section">
+          <span className="team-card__label">
+            {isSynthesis ? "优先级建议" : "建议行动"}
+          </span>
+          <ol className="team-card__list">
+            {summary.actions.map((item, index) => (
+              <li key={`action-${index}`}>{item}</li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+      {summary.gaps.length ? (
+        <div className="team-card__section">
+          <span className="team-card__label">证据缺口</span>
+          <ul className="team-card__list">
+            {summary.gaps.map((item, index) => (
+              <li key={`gap-${index}`}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {summary.extras.length ? (
+        <div className="team-card__section">
+          {summary.extras.map((extra, index) => (
+            <p className="team-card__text" key={`${extra.label}-${index}`}>
+              <strong>{extra.label}：</strong>
+              {extra.text}
+            </p>
+          ))}
+        </div>
+      ) : null}
+      {empty ? (
+        <p className="team-card__sub">{team.result || "（无返回内容）"}</p>
+      ) : null}
+    </section>
+  );
+}
+
 export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
   function ChatPanel(
     {
@@ -369,6 +733,7 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
       onDecideApproval,
       onFollowUp,
       onRefresh,
+      onSessionUpdated,
     },
     ref,
   ) {
@@ -383,9 +748,85 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
     const scrollRef = useRef<HTMLDivElement>(null);
     const stickRef = useRef(true);
     const [showJump, setShowJump] = useState(false);
+    const [localReasoning, setLocalReasoning] = useState<ReasoningEffort>(
+      session.reasoning_effort ?? "auto",
+    );
+    const [localTeam, setLocalTeam] = useState<boolean>(
+      Boolean(session.team_enabled),
+    );
+    const [controlBusy, setControlBusy] = useState<"" | "reasoning" | "team">("");
+    const [controlError, setControlError] = useState("");
+    const [controlNotice, setControlNotice] = useState("");
 
     const isTerminal = TERMINAL_STATUSES.has(session.status);
     const active = !isTerminal;
+
+    useEffect(() => {
+      setLocalReasoning(session.reasoning_effort ?? "auto");
+    }, [session.id, session.reasoning_effort]);
+
+    useEffect(() => {
+      setLocalTeam(Boolean(session.team_enabled));
+    }, [session.id, session.team_enabled]);
+
+    useEffect(() => {
+      setControlError("");
+      setControlNotice("");
+      setControlBusy("");
+    }, [session.id]);
+
+    const patchSessionControl = useCallback(
+      async (
+        kind: "reasoning" | "team",
+        patch: SessionPatch,
+        previous: ReasoningEffort | boolean,
+      ) => {
+        if (controlBusy) return;
+        setControlBusy(kind);
+        setControlError("");
+        setControlNotice("");
+        try {
+          const updated = await api.patchSession(session.id, patch);
+          onSessionUpdated?.({ ...session, ...updated });
+          if (kind === "reasoning") {
+            setLocalReasoning(
+              updated.reasoning_effort ?? patch.reasoning_effort ?? "auto",
+            );
+          } else {
+            setLocalTeam(Boolean(updated.team_enabled ?? patch.team_enabled));
+          }
+          setControlNotice(
+            !isTerminal
+              ? "已保存，下一轮生效（运行中的会话将在下一次 LLM 调用使用新设置）"
+              : "已保存",
+          );
+        } catch (reason) {
+          if (kind === "reasoning") {
+            setLocalReasoning(previous as ReasoningEffort);
+          } else {
+            setLocalTeam(Boolean(previous));
+          }
+          setControlError(errorMessage(reason, "保存会话设置失败"));
+        } finally {
+          setControlBusy("");
+        }
+      },
+      [controlBusy, isTerminal, onSessionUpdated, session],
+    );
+
+    const handleReasoningChange = (next: ReasoningEffort) => {
+      const previous = localReasoning;
+      if (next === previous || controlBusy) return;
+      setLocalReasoning(next);
+      void patchSessionControl("reasoning", { reasoning_effort: next }, previous);
+    };
+
+    const handleTeamChange = (next: boolean) => {
+      const previous = localTeam;
+      if (next === previous || controlBusy) return;
+      setLocalTeam(next);
+      void patchSessionControl("team", { team_enabled: next }, previous);
+    };
     const pendingApprovals = useMemo(
       () => approvals.filter((item) => item.status === "pending"),
       [approvals],
@@ -520,27 +961,86 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
     return (
       <aside className="chat-panel" aria-label="Agent 对话">
         <header className="chat-head">
-          <div className="chat-head__title">
-            <span className="chat-avatar chat-avatar--agent" aria-hidden="true">
-              <Icon name="bot" size={22} />
-            </span>
-            <div>
-              <h2>Agent 对话</h2>
-              <p>
-                {session.mode === "live" ? "实时检测" : "模拟演示"} ·{" "}
-                {isTerminal ? "会话已结束" : "会话进行中"}
-                {session.parent_session_id ? " · 续跑" : ""}
-              </p>
+          <div className="chat-head__row">
+            <div className="chat-head__title">
+              <span className="chat-avatar chat-avatar--agent" aria-hidden="true">
+                <Icon name="bot" size={22} />
+              </span>
+              <div>
+                <h2>
+                  Agent 对话
+                  {localTeam ? (
+                    <span className="pill pill--team chat-head__team-badge">
+                      团队协作
+                    </span>
+                  ) : null}
+                </h2>
+                <p>
+                  {session.mode === "live" ? "实时检测" : "模拟演示"} ·{" "}
+                  {isTerminal ? "会话已结束" : "会话进行中"}
+                  {session.parent_session_id ? " · 续跑" : ""}
+                </p>
+              </div>
             </div>
+            <span
+              className={`conn conn--${shownSse}`}
+              role="status"
+              title="SSE 实时连接状态"
+            >
+              <span className="conn__dot" aria-hidden="true" />
+              {CONN_LABELS[shownSse]}
+            </span>
           </div>
-          <span
-            className={`conn conn--${shownSse}`}
-            role="status"
-            title="SSE 实时连接状态"
-          >
-            <span className="conn__dot" aria-hidden="true" />
-            {CONN_LABELS[shownSse]}
-          </span>
+          <div className="chat-head__controls">
+            <label className="chat-control" htmlFor="chat-reasoning-effort">
+              <span>推理等级</span>
+              <select
+                id="chat-reasoning-effort"
+                value={localReasoning}
+                onChange={(event) =>
+                  handleReasoningChange(event.target.value as ReasoningEffort)
+                }
+                disabled={controlBusy !== ""}
+                aria-label="推理等级"
+              >
+                <option value="auto">自动</option>
+                <option value="low">低</option>
+                <option value="medium">中</option>
+                <option value="high">高</option>
+              </select>
+            </label>
+            <label
+              className={`chat-toggle${localTeam ? " is-on" : ""}`}
+              htmlFor="chat-team-enabled"
+              title="开启后，Planner 第一轮前并行运行 Scout / Pentester / Reviewer 团队会诊（live 会话）"
+            >
+              <input
+                id="chat-team-enabled"
+                type="checkbox"
+                checked={localTeam}
+                onChange={(event) => handleTeamChange(event.target.checked)}
+                disabled={controlBusy !== ""}
+              />
+              <Icon name="team" size={16} />
+              <span>团队协作</span>
+            </label>
+            {controlBusy ? (
+              <span className="chat-control__saving" role="status">
+                <span className="spinner spinner--xs" aria-hidden="true" />
+                正在保存…
+              </span>
+            ) : null}
+          </div>
+          {controlError ? (
+            <p className="form-error chat-control__error" role="alert">
+              {controlError}
+            </p>
+          ) : null}
+          {controlNotice ? (
+            <p className="chat-control__notice" role="status" aria-live="polite">
+              {controlNotice}
+            </p>
+          ) : null}
         </header>
 
         <div
@@ -592,6 +1092,9 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
                   }
                 />
               );
+            }
+            if (item.kind === "team") {
+              return <TeamCard key={item.key} team={item.team} />;
             }
             return (
               <div className="chat-system chat-system--event" role="note" key={item.key}>

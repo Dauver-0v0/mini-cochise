@@ -898,6 +898,102 @@ class GitHubToolService:
             self._save_registry()
             return tool
 
+    def _find_tool(self, tool_id: str) -> ToolManifest | None:
+        exact = self._tools.get(tool_id)
+        if exact is not None:
+            return exact
+        matches = [item for item in self._tools.values() if item.name == tool_id]
+        return matches[0] if matches else None
+
+    def disable(self, tool_id: str) -> ToolManifest:
+        """Disable a registered external tool (always allowed)."""
+
+        with self._lock:
+            tool = self._find_tool(tool_id)
+            if tool is None:
+                raise KeyError(tool_id)
+            if tool.enabled:
+                tool.enabled = False
+                self._save_registry()
+            return tool
+
+    def _manifest_path(self, value: str) -> Path | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        path = Path(value)
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        return path
+
+    @staticmethod
+    def _safe_remove_target(path: Path | None, roots: tuple[Path, ...]) -> bool:
+        """Remove a file/dir only when it resolves strictly inside a cache root."""
+
+        if path is None:
+            return False
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        allowed = False
+        for root in roots:
+            try:
+                root_resolved = root.resolve()
+            except OSError:
+                continue
+            if resolved == root_resolved:
+                return False
+            if resolved.is_relative_to(root_resolved):
+                allowed = True
+                break
+        if not allowed or not resolved.exists():
+            return False
+        try:
+            if resolved.is_dir():
+                shutil.rmtree(resolved)
+            else:
+                resolved.unlink()
+        except OSError:
+            return False
+        return True
+
+    def remove(self, tool_id: str) -> bool:
+        """Remove an external tool registration and its controlled cache files."""
+
+        with self._lock:
+            tool = self._find_tool(tool_id)
+            if tool is None:
+                raise KeyError(tool_id)
+            removed_id = tool.id
+            clone_path = self._manifest_path(tool.clone_path)
+            artifact_path = self._manifest_path(tool.artifact_path)
+            log_path = self._manifest_path(tool.log_path)
+            self._tools.pop(removed_id, None)
+            self._save_registry()
+        # Only the controlled cache subdirectories may be cleaned.
+        data_roots: tuple[Path, ...] = (
+            self.repos_dir.resolve(),
+            self.builds_dir.resolve(),
+        )
+        file_roots: tuple[Path, ...] = (
+            self.jobs_dir.resolve(),
+            self.metadata_dir.resolve(),
+        )
+        self._safe_remove_target(
+            artifact_path,
+            data_roots if artifact_path not in (clone_path, log_path) else (),
+        )
+        self._safe_remove_target(clone_path, data_roots)
+        if log_path is not None and log_path.suffix == ".json":
+            self._safe_remove_target(log_path, file_roots)
+        try:
+            _, owner, repo = parse_github_url(tool.repo_url)
+        except ValueError:
+            owner = repo = ""
+        if owner and repo:
+            self._safe_remove_target(self._metadata_path(owner, repo), file_roots)
+        return True
+
     def _update_job(self, job: OnboardingJob, **updates: Any) -> None:
         with self._lock:
             for key, value in updates.items():

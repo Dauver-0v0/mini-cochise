@@ -1,5 +1,5 @@
 param(
-    [int]$Port = 8000,
+    [int]$Port = 9167,
     [switch]$NoBrowser,
     [switch]$SkipBuild,
     [switch]$RequireLive,
@@ -114,7 +114,7 @@ if (-not $SkipBuild) {
 $existingPid = Get-ListenerPid $Port
 if ($existingPid -ne 0) {
     Write-Host "[FAIL] Port $Port is already in use (PID $existingPid)." -ForegroundColor Red
-    Write-Host "       Stop that process first, or use: scripts/start.ps1 -Port 8010" -ForegroundColor Yellow
+    Write-Host "       Stop that process first, or use: scripts/start.ps1 -Port 9177" -ForegroundColor Yellow
     exit 1
 }
 

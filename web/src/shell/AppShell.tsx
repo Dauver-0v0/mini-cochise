@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Link,
   NavLink,
@@ -7,15 +7,18 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { api } from "../api";
+import type { SessionRecord } from "../api";
 import { useApp } from "../state";
+import { NewSessionModal } from "../components/NewSessionModal";
+import { SessionActionsMenu } from "../components/SessionActionsMenu";
 import {
   Feedback,
   Icon,
-  errorMessage,
   formatTime,
   sessionStatusLabel,
+  sessionTitle,
   shortId,
+  sortSessions,
 } from "../components/ui";
 
 function navClass({ isActive }: { isActive: boolean }): string {
@@ -35,8 +38,8 @@ export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState("");
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
 
   const routeSessionId =
@@ -58,6 +61,9 @@ export function AppShell() {
   const onProjectRoute = location.pathname.startsWith("/projects/");
   const onHistoryRoute = location.pathname.startsWith("/history");
 
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+
   useEffect(() => {
     setMobileOpen(false);
   }, [location.pathname, location.search]);
@@ -75,34 +81,109 @@ export function AppShell() {
     return () => document.removeEventListener("keydown", handleKey);
   }, [mobileOpen]);
 
-  const createSession = useCallback(async () => {
-    if (!project || creating) return;
-    setCreating(true);
-    setCreateError("");
-    try {
-      const created = await api.createSession({
-        task_id: "P01",
-        mode: project.target_url && project.target_url.trim() ? "live" : "mock",
-        project_id: project.id,
-      });
+  const openSession = useCallback(
+    (target: SessionRecord) => {
+      const current = workspaceRef.current;
+      const pid = target.project_id ?? current.projectId ?? current.project?.id ?? null;
       setWorkspace({
-        ...workspace,
-        projectId: project.id,
-        project,
-        sessions: [
-          created,
-          ...workspace.sessions.filter((item) => item.id !== created.id),
-        ],
-        activeSessionId: created.id,
+        ...current,
+        projectId: pid ?? current.projectId,
+        sessions: [target, ...current.sessions.filter((item) => item.id !== target.id)],
+        activeSessionId: target.id,
       });
-      rememberContext(project.id, created.id);
-      navigate(`/projects/${project.id}/sessions/${created.id}`);
-    } catch (error) {
-      setCreateError(errorMessage(error, "新建会话失败"));
-    } finally {
-      setCreating(false);
-    }
-  }, [creating, navigate, project, rememberContext, setWorkspace, workspace]);
+      if (pid) {
+        rememberContext(pid, target.id);
+        navigate(`/projects/${pid}/sessions/${target.id}`);
+      } else {
+        navigate(`/sessions/${target.id}`);
+      }
+    },
+    [navigate, rememberContext, setWorkspace],
+  );
+
+  const handleSessionCreated = useCallback(
+    (created: SessionRecord) => {
+      setNewSessionOpen(false);
+      openSession(created);
+    },
+    [openSession],
+  );
+
+  const handleSessionForked = useCallback(
+    (created: SessionRecord) => {
+      openSession(created);
+    },
+    [openSession],
+  );
+
+  const handleSessionUpdated = useCallback(
+    (next: SessionRecord) => {
+      const current = workspaceRef.current;
+      setWorkspace({
+        ...current,
+        sessions: current.sessions.map((item) =>
+          item.id === next.id ? { ...item, ...next } : item,
+        ),
+      });
+    },
+    [setWorkspace],
+  );
+
+  const sortedSessions = useMemo(() => sortSessions(sessions), [sessions]);
+  const activeSessions = useMemo(
+    () => sortedSessions.filter((session) => !session.archived),
+    [sortedSessions],
+  );
+  const archivedSessions = useMemo(
+    () => sortedSessions.filter((session) => session.archived),
+    [sortedSessions],
+  );
+
+  const renderSessionItem = (session: SessionRecord) => {
+    const active =
+      session.id === activeSessionId ||
+      (location.pathname.includes("/sessions/") &&
+        location.pathname.includes(session.id));
+    const title = sessionTitle(session);
+    return (
+      <li
+        key={session.id}
+        className={`session-row${session.archived ? " is-archived" : ""}`}
+      >
+        <Link
+          to={`/projects/${project?.id ?? session.project_id}/sessions/${session.id}`}
+          className={`session-link${active ? " is-active" : ""}`}
+          aria-current={active ? "page" : undefined}
+          title={`${title} · 会话 ${session.id}`}
+        >
+          <span
+            className={`status-dot status-dot--${session.status}`}
+            aria-hidden="true"
+          />
+          <span className="session-link__body">
+            <span className="session-link__title">
+              {session.pinned ? (
+                <Icon name="pin" size={13} className="session-link__pin" />
+              ) : null}
+              {title}
+            </span>
+            <span className="session-link__meta">
+              {sessionStatusLabel(session.status)} ·{" "}
+              {session.mode === "live" ? "实时" : "模拟"} ·{" "}
+              {shortId(session.id, 6)} · {formatTime(session.created_at)}
+              {session.archived ? " · 已归档" : ""}
+            </span>
+          </span>
+        </Link>
+        <SessionActionsMenu
+          session={session}
+          onUpdated={handleSessionUpdated}
+          onForked={handleSessionForked}
+          triggerClassName="session-row__menu"
+        />
+      </li>
+    );
+  };
 
   const apiLabel =
     apiOnline === null ? "连接中…" : apiOnline ? "服务在线" : "服务离线";
@@ -162,7 +243,7 @@ export function AppShell() {
             </span>
             <span className="brand__text">
               <strong>MINI COCHISE</strong>
-              <small>Agent Console · 0.5.0</small>
+              <small>Agent Console · 0.6.0</small>
             </span>
           </Link>
         </div>
@@ -212,54 +293,49 @@ export function AppShell() {
               <button
                 type="button"
                 className="btn btn--primary btn--sm sidebar__new"
-                onClick={() => void createSession()}
-                disabled={creating}
+                onClick={() => setNewSessionOpen(true)}
               >
-                <Icon name={creating ? "refresh" : "plus"} size={18} />
-                {creating ? "正在新建…" : "新建会话"}
+                <Icon name="plus" size={18} />
+                新建会话
               </button>
-              {createError ? (
-                <p className="sidebar__error" role="alert">
-                  {createError}
-                </p>
-              ) : null}
               <div className="sidebar__sessions" aria-label="当前项目会话列表">
                 {sessions.length === 0 ? (
                   <p className="sidebar__empty">还没有会话，点击上方按钮开始第一次检测。</p>
                 ) : (
-                  <ul className="session-list">
-                    {sessions.map((session) => {
-                      const active =
-                        session.id === activeSessionId ||
-                        (location.pathname.includes("/sessions/") &&
-                          location.pathname.includes(session.id));
-                      return (
-                        <li key={session.id}>
-                          <Link
-                            to={`/projects/${project.id}/sessions/${session.id}`}
-                            className={`session-link${active ? " is-active" : ""}`}
-                            aria-current={active ? "page" : undefined}
-                            title={`${session.task_title || session.task_id} · 会话 ${session.id}`}
-                          >
-                            <span
-                              className={`status-dot status-dot--${session.status}`}
-                              aria-hidden="true"
-                            />
-                            <span className="session-link__body">
-                              <span className="session-link__title">
-                                {session.task_title || session.task_id}
-                              </span>
-                              <span className="session-link__meta">
-                                {sessionStatusLabel(session.status)} ·{" "}
-                                {session.mode === "live" ? "实时" : "模拟"} ·{" "}
-                                {shortId(session.id, 6)} · {formatTime(session.created_at)}
-                              </span>
-                            </span>
-                          </Link>
-                        </li>
-                      );
-                    })}
-                  </ul>
+                  <>
+                    {activeSessions.length > 0 ? (
+                      <ul className="session-list">
+                        {activeSessions.map(renderSessionItem)}
+                      </ul>
+                    ) : (
+                      <p className="sidebar__empty">
+                        全部会话已归档，点击下方「显示归档」查看。
+                      </p>
+                    )}
+                    {archivedSessions.length > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          className="session-archive-toggle"
+                          aria-expanded={showArchived}
+                          onClick={() => setShowArchived((open) => !open)}
+                        >
+                          <Icon
+                            name="archive"
+                            size={15}
+                            className={showArchived ? "is-open" : undefined}
+                          />
+                          {showArchived ? "隐藏归档" : "显示归档"} (
+                          {archivedSessions.length})
+                        </button>
+                        {showArchived ? (
+                          <ul className="session-list session-list--archived">
+                            {archivedSessions.map(renderSessionItem)}
+                          </ul>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </>
                 )}
               </div>
             </div>
@@ -356,12 +432,19 @@ export function AppShell() {
         {apiOnline === false ? (
           <div className="app-offline" role="alert">
             <Feedback kind="error">
-              连接后端服务失败：当前展示的数据可能不是最新。请确认后端已在 127.0.0.1:8000 启动后刷新页面。
+              连接后端服务失败：当前展示的数据可能不是最新。请确认后端已在 127.0.0.1:9167 启动后刷新页面。
             </Feedback>
           </div>
         ) : null}
         <Outlet />
       </main>
+
+      <NewSessionModal
+        open={newSessionOpen}
+        project={project}
+        onClose={() => setNewSessionOpen(false)}
+        onCreated={handleSessionCreated}
+      />
     </div>
   );
 }

@@ -20,7 +20,7 @@ from .graph import build_session_graph, merge_graphs
 from .lab import ATTACKER_WORKSPACE, PROJECT_ROOT
 from .llm_client import LLMClient, LLMConfigurationError, LLMConfig, LLMClientError
 from .logger import EventLogger
-from .models import Event, TaskManifest
+from .models import REASONING_EFFORTS, Event, ReasoningEffort, TaskManifest
 from .projects import ProjectStore, RoePolicy
 from .reporting import (
     build_final_message,
@@ -33,16 +33,19 @@ from .reporting import (
 from .run_config import RunConfig, RunConfigError
 from .session_store import SessionStore
 from .settings_store import SettingsStore
+from . import storage_paths
 from .storage import redact_text, utc_now_iso
 from .tasks import TASKS_DIR, ManifestError, load_task
+from .team import run_team_consultation
 from .tool_onboarding import GitHubToolService
 from .tools import ToolRegistry
 
 SessionMode = Literal["mock", "live"]
 SessionStatus = Literal["pending", "running", "stopping", "completed", "failed", "stopped"]
 TERMINAL_STATUSES = {"completed", "failed", "stopped"}
-SESSION_LOG_DIR = PROJECT_ROOT / "logs" / "sessions"
+SESSION_LOG_DIR = storage_paths.SESSION_LOG_DIR
 CUSTOM_TASK_CATEGORY = "custom-red-team"
+TITLE_MAX_LENGTH = 120
 
 
 def _utc_now() -> datetime:
@@ -95,6 +98,35 @@ def _normalize_roe(roe: Any) -> dict[str, Any]:
         return RoePolicy.model_validate(roe or {}).model_dump(mode="json")
     except Exception:
         return RoePolicy().model_dump(mode="json")
+
+
+def _clean_title(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("title must be a string or null")
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > TITLE_MAX_LENGTH:
+        raise ValueError(f"title must be at most {TITLE_MAX_LENGTH} characters")
+    return text
+
+
+def _clean_reasoning_effort(value: Any) -> ReasoningEffort:
+    if value is None:
+        return "auto"
+    if not isinstance(value, str) or value.strip().lower() not in REASONING_EFFORTS:
+        raise ValueError(
+            "reasoning_effort must be one of: " + ", ".join(REASONING_EFFORTS)
+        )
+    return value.strip().lower()  # type: ignore[return-value]
+
+
+def _clean_bool(name: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
 
 
 def _is_ip(value: str) -> bool:
@@ -162,6 +194,14 @@ class SessionState:
     project_memory: list[dict[str, Any]] = field(default_factory=list)
     follow_up_session_id: str | None = None
     finalized: bool = False
+    title: str | None = None
+    pinned: bool = False
+    archived: bool = False
+    forked_from: str | None = None
+    updated_at: datetime | None = None
+    team_enabled: bool = False
+    reasoning_effort: ReasoningEffort = "auto"
+    llm_client: LLMClient | None = None
 
 
 class SessionManager:
@@ -287,6 +327,21 @@ class SessionManager:
             roe=_normalize_roe(meta.get("roe")),
             recon_enabled=bool(meta.get("recon_enabled", False)),
             finalized=True,
+            title=(
+                str(meta["title"]).strip()
+                if isinstance(meta.get("title"), str) and str(meta["title"]).strip()
+                else None
+            ),
+            pinned=bool(meta.get("pinned", False)),
+            archived=bool(meta.get("archived", False)),
+            forked_from=meta.get("forked_from"),
+            updated_at=_parse_dt(meta.get("updated_at")) or _parse_dt(meta.get("created_at"), _utc_now()),
+            team_enabled=bool(meta.get("team_enabled", False)),
+            reasoning_effort=(
+                str(meta.get("reasoning_effort"))
+                if meta.get("reasoning_effort") in REASONING_EFFORTS
+                else "auto"
+            ),  # type: ignore[arg-type]
         )
         logger = EventLogger(
             log_file,
@@ -335,6 +390,13 @@ class SessionManager:
                 "roe": dict(state.roe),
                 "recon_enabled": state.recon_enabled,
                 "follow_up_session_id": state.follow_up_session_id,
+                "title": state.title,
+                "pinned": state.pinned,
+                "archived": state.archived,
+                "forked_from": state.forked_from,
+                "updated_at": _iso(state.updated_at),
+                "team_enabled": state.team_enabled,
+                "reasoning_effort": state.reasoning_effort,
                 "task_manifest": (
                     state.task_manifest.model_dump(mode="json")
                     if state.task_manifest is not None
@@ -367,7 +429,13 @@ class SessionManager:
         project_memory: list[dict[str, Any]] | None = None,
         recon_enabled: bool | None = None,
         instructions: str | None = None,
+        title: str | None = None,
+        team_enabled: bool = False,
+        reasoning_effort: str = "auto",
+        forked_from: str | None = None,
     ) -> SessionState:
+        clean_title = _clean_title(title)
+        clean_effort = _clean_reasoning_effort(reasoning_effort)
         if custom_task is None:
             try:
                 task = load_task(task_id, self.tasks_dir)
@@ -426,6 +494,7 @@ class SessionManager:
             log_file=self.log_dir / f"{session_id}.jsonl",
             status="running",
             started_at=_utc_now(),
+            updated_at=_utc_now(),
             custom=custom_task is not None,
             task_manifest=custom_task,
             max_steps=max_steps,
@@ -435,9 +504,13 @@ class SessionManager:
             scope=scope,
             messages=messages_list,
             parent_session_id=parent_session_id,
+            forked_from=forked_from,
+            title=clean_title,
             request_meta=meta_in,
             roe=_normalize_roe(roe),
             recon_enabled=bool(recon_enabled),
+            team_enabled=bool(team_enabled),
+            reasoning_effort=clean_effort,
             pending_operator=[dict(item) for item in pending_operator or []],
             project_memory=[dict(item) for item in project_memory or []],
         )
@@ -490,10 +563,15 @@ class SessionManager:
         states = self.all_states()
         if project_id is not None:
             states = [state for state in states if state.project_id == project_id]
-        return [
-            self.snapshot(state, include_events=False)
-            for state in sorted(states, key=lambda item: item.created_at, reverse=True)
-        ]
+        ordered = sorted(
+            states,
+            key=lambda item: (
+                bool(item.pinned),
+                item.updated_at or item.created_at,
+            ),
+            reverse=True,
+        )
+        return [self.snapshot(state, include_events=False) for state in ordered]
 
     def snapshot(self, state: SessionState, *, include_events: bool = True) -> dict[str, Any]:
         with state.lock:
@@ -534,6 +612,14 @@ class SessionManager:
                 "approvals": [dict(item) for item in state.approvals],
                 "review": dict(state.review),
                 "parent_session_id": state.parent_session_id,
+                "title": state.title,
+                "display_title": state.title or state.task_title,
+                "pinned": state.pinned,
+                "archived": state.archived,
+                "forked_from": state.forked_from,
+                "updated_at": _iso(state.updated_at or state.created_at),
+                "team_enabled": state.team_enabled,
+                "reasoning_effort": state.reasoning_effort,
                 "report_available": state.report_available,
                 "follow_up_session_id": state.follow_up_session_id,
             }
@@ -602,6 +688,9 @@ class SessionManager:
                 request_meta=request_meta,
                 roe=dict(state.roe or {}),
                 recon_enabled=state.recon_enabled,
+                title=state.title,
+                team_enabled=state.team_enabled,
+                reasoning_effort=state.reasoning_effort,
             )
         return self.create(
             task_id=state.task_id,
@@ -610,6 +699,132 @@ class SessionManager:
             project_name=state.project_name,
             request_meta=request_meta,
             roe=dict(state.roe or {}),
+            title=state.title,
+            team_enabled=state.team_enabled,
+            reasoning_effort=state.reasoning_effort,
+        )
+
+    # ------------------------------------------------------------------ update / fork
+    def update(self, session_id: str, changes: dict[str, Any]) -> SessionState:
+        """Patch mutable session metadata and propagate reasoning effort live."""
+
+        state = self.get(session_id)
+        allowed = {"title", "pinned", "archived", "team_enabled", "reasoning_effort"}
+        unknown = sorted(set(changes) - allowed)
+        if unknown:
+            raise ValueError("unsupported session fields: " + ", ".join(unknown))
+        parsed: dict[str, Any] = {}
+        if "title" in changes:
+            parsed["title"] = _clean_title(changes["title"])
+        if "pinned" in changes:
+            parsed["pinned"] = _clean_bool("pinned", changes["pinned"])
+        if "archived" in changes:
+            parsed["archived"] = _clean_bool("archived", changes["archived"])
+        if "team_enabled" in changes:
+            parsed["team_enabled"] = _clean_bool(
+                "team_enabled", changes["team_enabled"]
+            )
+        if "reasoning_effort" in changes:
+            parsed["reasoning_effort"] = _clean_reasoning_effort(
+                changes["reasoning_effort"]
+            )
+        with state.lock:
+            for key, value in parsed.items():
+                setattr(state, key, value)
+            state.updated_at = _utc_now()
+            llm_client = state.llm_client
+            effort = state.reasoning_effort
+        if llm_client is not None:
+            llm_client.reasoning_effort = effort
+        self._persist_session(state)
+        return state
+
+    def fork(
+        self, session_id: str, content: str, title: str | None = None
+    ) -> SessionState:
+        """Create a new session inheriting config/chat history and run ``content``."""
+
+        state = self.get(session_id)
+        text = str(content or "").strip()
+        if not text:
+            raise ValueError("content must not be empty")
+        clean_title = _clean_title(title) if title is not None else None
+        with state.lock:
+            inherited_messages = [dict(item) for item in state.messages]
+            source_custom = bool(state.custom)
+            source_manifest = state.task_manifest
+            source_task_id = state.task_id
+            source_mode = state.mode
+            source_max_steps = state.max_steps
+            source_project_id = state.project_id
+            source_project_name = state.project_name
+            source_scope = list(state.scope)
+            source_roe = dict(state.roe or {})
+            source_recon = state.recon_enabled
+            source_team = state.team_enabled
+            source_effort = state.reasoning_effort
+            source_request_meta = dict(state.request_meta or {})
+            source_memory = [dict(item) for item in state.project_memory]
+        new_message = {
+            "id": f"msg-{uuid.uuid4().hex[:8]}",
+            "role": "user",
+            "content": text[:8000],
+            "ts": utc_now_iso(),
+            "kind": "chat",
+        }
+        inherited_messages.append(new_message)
+        project = (
+            self.projects.get_optional(source_project_id)
+            if source_project_id
+            else None
+        )
+        pname = source_project_name or (project.get("name") if project else None)
+        custom_task: TaskManifest | None = None
+        if source_custom and source_manifest is not None:
+            custom_task = source_manifest.model_copy(
+                update={
+                    "id": f"C-{uuid.uuid4().hex[:8]}",
+                    "title": text[:80],
+                    "description": text,
+                    "objective": text,
+                }
+            )
+            new_task_id = custom_task.id
+        else:
+            new_task_id = source_task_id
+        request_meta = dict(source_request_meta)
+        request_meta.update(
+            {
+                "task_id": new_task_id,
+                "project_id": source_project_id,
+                "project_name": pname,
+                "scope": source_scope,
+                "instructions": text,
+                "mode": source_mode,
+                "team_enabled": source_team,
+                "reasoning_effort": source_effort,
+            }
+        )
+        chosen_title = clean_title or text[:80]
+        return self.create(
+            task_id=new_task_id,
+            mode=source_mode,
+            custom_task=custom_task,
+            max_steps=source_max_steps,
+            project=project,
+            project_name=pname,
+            request_meta=request_meta,
+            parent_session_id=state.id,
+            forked_from=state.id,
+            messages=inherited_messages,
+            pending_operator=[{"content": text, "event_id": None}],
+            roe=source_roe,
+            project_memory=source_memory,
+            recon_enabled=source_recon,
+            instructions=text,
+            title=chosen_title,
+            team_enabled=source_team,
+            reasoning_effort=source_effort,
         )
 
     def _emit(self, state: SessionState, event_name: str, **kwargs: Any) -> Event | None:
@@ -845,6 +1060,8 @@ class SessionManager:
             pending_operator=[{"content": content, "event_id": None}],
             roe=dict(state.roe or {}),
             recon_enabled=state.recon_enabled,
+            team_enabled=state.team_enabled,
+            reasoning_effort=state.reasoning_effort,
         )
         with state.lock:
             state.follow_up_session_id = new_state.id
@@ -1008,32 +1225,42 @@ class SessionManager:
             )
         else:
             client = LLMClient(config=llm_config, mock=False)
-        if self.tools_factory is not None:
-            tools = self.tools_factory(task)
-        else:
-            tools = ToolRegistry.for_task(
+        with state.lock:
+            client.reasoning_effort = state.reasoning_effort
+            state.llm_client = client
+        try:
+            if self.tools_factory is not None:
+                tools = self.tools_factory(task)
+            else:
+                tools = ToolRegistry.for_task(
+                    task,
+                    workspace_dir=ATTACKER_WORKSPACE,
+                    tasks_dir=self.tasks_dir,
+                    external_service=self.external_tool_service,
+                    disabled_builtin_tools=self.settings_store.disabled_builtin_tools(),
+                )
+            return run_task(
                 task,
-                workspace_dir=ATTACKER_WORKSPACE,
+                config,
+                client,
+                tools,
                 tasks_dir=self.tasks_dir,
-                external_service=self.external_tool_service,
+                log_file=state.log_file,
+                run_id=state.id,
+                on_event=lambda event: self._on_event(state, event),
+                stop_event=state.stop_event,
+                event_logger=state.logger,
+                project_memory=state.project_memory,
+                confirmation_callback=self._make_confirmation_callback(state),
+                operator_message_source=lambda: self._drain_operator(state),
+                chat_history=self._chat_history(state),
+                recon_enabled=state.recon_enabled and self.task_is_custom(state),
+                team_enabled=state.team_enabled and self.task_is_custom(state),
             )
-        return run_task(
-            task,
-            config,
-            client,
-            tools,
-            tasks_dir=self.tasks_dir,
-            log_file=state.log_file,
-            run_id=state.id,
-            on_event=lambda event: self._on_event(state, event),
-            stop_event=state.stop_event,
-            event_logger=state.logger,
-            project_memory=state.project_memory,
-            confirmation_callback=self._make_confirmation_callback(state),
-            operator_message_source=lambda: self._drain_operator(state),
-            chat_history=self._chat_history(state),
-            recon_enabled=state.recon_enabled and self.task_is_custom(state),
-        )
+        finally:
+            with state.lock:
+                if state.llm_client is client:
+                    state.llm_client = None
 
     @staticmethod
     def task_is_custom(state: SessionState) -> bool:
@@ -1092,6 +1319,19 @@ class SessionManager:
         if self._pause(state, 0.18):
             finish(False, "stopped", "mock session stopped before planning")
             return
+        if state.team_enabled:
+            # Mock sessions never call a real team model; record a deterministic
+            # briefing so the team_* events still appear before the planner.
+            try:
+                run_team_consultation(
+                    client=LLMClient(mock=True),
+                    logger=logger,
+                    task=task,
+                    context={"kb_summary": {}},
+                    kb=None,
+                )
+            except Exception:
+                pass
         goal = task.objective or task.title
         logger.emit(
             "planner",

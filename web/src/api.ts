@@ -1,9 +1,10 @@
 /**
- * Mini Cochise 0.5.0 API client + shared types.
- * Field names follow docs/0.5.0-api-contract.md strictly.
+ * Mini Cochise 0.6.0 API client + shared types.
+ * Field names follow docs/0.6.0-api-contract.md strictly (0.5.0 compatible).
  */
 
 export type SessionMode = "mock" | "live";
+export type ReasoningEffort = "auto" | "low" | "medium" | "high";
 export type SessionStatus =
   | "pending"
   | "running"
@@ -161,6 +162,15 @@ export interface SessionRecord {
   review?: ReviewState;
   report_available?: boolean;
   parent_session_id?: string | null;
+  /* 0.6.0 additions */
+  title?: string | null;
+  display_title?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  forked_from?: string | null;
+  updated_at?: string | null;
+  team_enabled?: boolean;
+  reasoning_effort?: ReasoningEffort;
 }
 
 export interface SessionCreateInput {
@@ -172,6 +182,22 @@ export interface SessionCreateInput {
   scope?: string[];
   allowed_tools?: string[];
   max_steps?: number;
+  title?: string;
+  team_enabled?: boolean;
+  reasoning_effort?: ReasoningEffort;
+}
+
+export interface SessionPatch {
+  title?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+  team_enabled?: boolean;
+  reasoning_effort?: ReasoningEffort;
+}
+
+export interface ForkSessionInput {
+  content: string;
+  title?: string;
 }
 
 export interface MessageResponse {
@@ -314,6 +340,10 @@ export interface Settings {
   roles: RoleMap;
   font_scale: number;
   approval_default: boolean;
+  disabled_builtin_tools?: string[];
+  data_dir?: string;
+  data_dir_resolved?: string;
+  data_dir_source?: string;
 }
 
 export interface SettingsPatch {
@@ -324,6 +354,32 @@ export interface SettingsPatch {
   budgets?: Budgets;
   font_scale?: number;
   approval_default?: boolean;
+  disabled_builtin_tools?: string[];
+}
+
+/* ------------------------------------------------------------------ */
+/* Storage                                                             */
+/* ------------------------------------------------------------------ */
+
+export type StorageSource = "env" | "config" | "default";
+
+export interface StorageInfo {
+  data_dir: string;
+  resolved_path: string;
+  default_path: string;
+  source: StorageSource;
+  config_path: string;
+  executable: string;
+  restart_required: boolean;
+}
+
+export interface StorageUpdateResult {
+  data_dir: string;
+  resolved_path: string;
+  source: StorageSource;
+  config_path: string;
+  restart_required: boolean;
+  message: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -383,6 +439,13 @@ export interface ExternalTool {
   default_branch: string;
   healthcheck_output: string;
   log_path: string;
+}
+
+export interface ToolToggleResult {
+  id: string;
+  kind: "builtin" | "external";
+  enabled: boolean;
+  manifest?: ExternalTool;
 }
 
 export interface OnboardingJob {
@@ -599,6 +662,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  patchSession: (sessionId: string, patch: SessionPatch) =>
+    request<SessionRecord>(`/api/sessions/${enc(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  forkSession: (sessionId: string, input: ForkSessionInput) =>
+    request<SessionRecord>(`/api/sessions/${enc(sessionId)}/fork`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
   getSession: (sessionId: string) =>
     request<SessionRecord>(`/api/sessions/${enc(sessionId)}`),
   listSessions: (projectId?: string) =>
@@ -680,6 +753,14 @@ export const api = {
       body: JSON.stringify(model ? { model } : {}),
     }),
 
+  /* ---------------- storage ---------------- */
+  getStorage: () => request<StorageInfo>("/api/storage"),
+  updateStorage: (dataDir: string) =>
+    request<StorageUpdateResult>("/api/storage", {
+      method: "PUT",
+      body: JSON.stringify({ data_dir: dataDir }),
+    }),
+
   /* ---------------- tools ---------------- */
   getTools: () => request<{ tools: ToolInfo[] }>("/api/tools"),
   getToolsWithExternal: () =>
@@ -703,6 +784,15 @@ export const api = {
   enableTool: (toolId: string) =>
     request<ExternalTool>(`/api/tools/${enc(toolId)}/enable`, {
       method: "POST",
+    }),
+  toggleTool: (toolId: string, enabled: boolean) =>
+    request<ToolToggleResult>(`/api/tools/${enc(toolId)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteTool: (toolId: string) =>
+    request<{ deleted: boolean }>(`/api/tools/${enc(toolId)}`, {
+      method: "DELETE",
     }),
 
   /* ---------------- legacy data ---------------- */

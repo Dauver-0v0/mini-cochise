@@ -18,7 +18,13 @@ def _ignore(_directory: str, names: list[str]) -> set[str]:
     return {
         name
         for name in names
-        if name in {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+        if name in {
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            "storage.json",
+        }
         or name.endswith((".pyc", ".pyo"))
     }
 

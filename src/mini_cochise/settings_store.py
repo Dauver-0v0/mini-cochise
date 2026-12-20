@@ -28,6 +28,12 @@ from .storage import (
 
 RoleName = Literal["planner", "executor", "compressor"]
 ROLES: tuple[RoleName, ...] = ("planner", "executor", "compressor")
+BUILTIN_TOOL_NAMES: tuple[str, ...] = (
+    "run_shell",
+    "read_file",
+    "http_request",
+    "submit_proof",
+)
 _API_STYLES = ("openai", "litellm")
 BUDGET_FIELDS = (
     "max_planner_rounds",
@@ -99,6 +105,7 @@ def _default_settings() -> dict[str, Any]:
         "approval_default": False,
         "budgets": {},
         "default_mode": None,
+        "disabled_builtin_tools": [],
     }
 
 
@@ -156,6 +163,15 @@ class SettingsStore:
         default_mode = raw.get("default_mode")
         if default_mode in {"mock", "live"}:
             settings["default_mode"] = default_mode
+        disabled = raw.get("disabled_builtin_tools")
+        if isinstance(disabled, list):
+            cleaned: set[str] = set()
+            for item in disabled:
+                if isinstance(item, str) and item.strip() in BUILTIN_TOOL_NAMES:
+                    cleaned.add(item.strip())
+            settings["disabled_builtin_tools"] = [
+                name for name in BUILTIN_TOOL_NAMES if name in cleaned
+            ]
         return settings
 
     def _save(self, settings: dict[str, Any]) -> None:
@@ -493,6 +509,42 @@ class SettingsStore:
             settings["default_mode"] = value
             self._save(settings)
 
+    # ------------------------------------------------------------------ builtin tools
+    def disabled_builtin_tools(self) -> list[str]:
+        with self._lock:
+            return list(self._load()["disabled_builtin_tools"])
+
+    def set_disabled_builtin_tools(self, names: list[str]) -> list[str]:
+        if not isinstance(names, list):
+            raise SettingsError("disabled_builtin_tools must be a list of tool names")
+        cleaned: set[str] = set()
+        for item in names:
+            if not isinstance(item, str):
+                raise SettingsError("disabled_builtin_tools items must be strings")
+            name = item.strip()
+            if name not in BUILTIN_TOOL_NAMES:
+                raise SettingsError(f"unknown builtin tool: {name}")
+            cleaned.add(name)
+        ordered = [name for name in BUILTIN_TOOL_NAMES if name in cleaned]
+        with self._lock:
+            settings = self._load()
+            settings["disabled_builtin_tools"] = ordered
+            self._save(settings)
+        return ordered
+
+    def set_builtin_tool_enabled(self, name: str, enabled: bool) -> list[str]:
+        if name not in BUILTIN_TOOL_NAMES:
+            raise KeyError(name)
+        if not isinstance(enabled, bool):
+            raise SettingsError("enabled must be a boolean")
+        with self._lock:
+            current = list(self._load()["disabled_builtin_tools"])
+            if enabled:
+                current = [item for item in current if item != name]
+            elif name not in current:
+                current.append(name)
+            return self.set_disabled_builtin_tools(current)
+
     # ------------------------------------------------------------------ LLM resolution
     def secret_values(self) -> list[str]:
         with self._lock:
@@ -580,4 +632,5 @@ class SettingsStore:
             },
             "font_scale": float(settings["font_scale"]),
             "approval_default": bool(settings["approval_default"]),
+            "disabled_builtin_tools": list(settings["disabled_builtin_tools"]),
         }

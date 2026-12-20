@@ -218,6 +218,7 @@ class Executor:
                 "note": "Use paths relative to this directory or under it.",
             },
             "step": {"number": step, "max_steps": max_steps},
+            "reasoning_effort": getattr(self.client, "reasoning_effort", "auto"),
         }
         external_tools = (
             self.tools.external_capabilities()

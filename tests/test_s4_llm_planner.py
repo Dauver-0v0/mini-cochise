@@ -200,7 +200,14 @@ def test_planner_context_only_contains_description_kb_and_budget():
     user_text = messages[1]["content"]
     context_text = user_text.split("Context:\n", 1)[1]
     context = json.loads(context_text)
-    assert set(context) == {"task", "kb_summary", "remaining_budget"}
+    # 0.6.0: reasoning_effort is part of the planner context.
+    assert set(context) == {
+        "task",
+        "kb_summary",
+        "remaining_budget",
+        "reasoning_effort",
+    }
+    assert context["reasoning_effort"] == "auto"
     assert set(context["task"]) == {
         "id",
         "title",

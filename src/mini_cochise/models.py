@@ -193,7 +193,14 @@ EventName = Literal[
     "assistant_message",
     "recon_start",
     "recon_result",
+    "team_start",
+    "team_result",
+    "team_synthesis",
 ]
+
+
+ReasoningEffort = Literal["auto", "low", "medium", "high"]
+REASONING_EFFORTS: tuple[str, ...] = ("auto", "low", "medium", "high")
 
 
 class Event(StrictModel):
@@ -202,7 +209,7 @@ class Event(StrictModel):
     run_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
     event: EventName
-    agent: Literal["planner", "executor", "controller", "system"] | None = None
+    agent: Literal["planner", "executor", "controller", "system", "team"] | None = None
     model: str | None = None
     prompt_tokens: int | None = Field(default=None, ge=0)
     completion_tokens: int | None = Field(default=None, ge=0)

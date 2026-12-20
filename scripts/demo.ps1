@@ -2,7 +2,7 @@ param(
     [string]$TaskId = "P01",
     [ValidateSet("live", "mock")]
     [string]$Mode = "live",
-    [string]$BaseUrl = "http://127.0.0.1:8000",
+    [string]$BaseUrl = "http://127.0.0.1:9167",
     [switch]$NoBrowser,
     [switch]$SkipReset,
     [switch]$SkipLiveCheck
