@@ -8,7 +8,7 @@ import json
 import time
 from pathlib import Path
 from threading import Event as ThreadEvent
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import ValidationError
 
@@ -27,6 +27,11 @@ from .tools import ToolRegistry
 DEFAULT_EXECUTOR_PROMPT_PATH = (
     Path(__file__).resolve().parent / "prompts" / "executor.md"
 )
+CUSTOM_EXECUTOR_PROMPT_PATH = (
+    Path(__file__).resolve().parent / "prompts" / "executor_custom.md"
+)
+CUSTOM_TASK_CATEGORY = "custom-red-team"
+FINISH_TOOL = "finish_task"
 
 
 class ExecutorError(RuntimeError):
@@ -150,8 +155,9 @@ class Executor:
         kb: KnowledgeBase,
         logger: EventLogger,
         budget: RunBudget | None = None,
-        prompt_path: Path | str = DEFAULT_EXECUTOR_PROMPT_PATH,
+        prompt_path: Path | str | None = None,
         stop_event: ThreadEvent | None = None,
+        confirmation_callback: Callable[[str, dict[str, Any], str], Any] | None = None,
     ) -> None:
         self.client = client
         self.tools = tools
@@ -159,8 +165,15 @@ class Executor:
         self.kb = kb
         self.logger = logger
         self.budget = budget
+        if prompt_path is None:
+            prompt_path = (
+                CUSTOM_EXECUTOR_PROMPT_PATH
+                if task.category == CUSTOM_TASK_CATEGORY
+                else DEFAULT_EXECUTOR_PROMPT_PATH
+            )
         self.prompt_path = Path(prompt_path)
         self.stop_event = stop_event
+        self.confirmation_callback = confirmation_callback
         try:
             self.system_prompt = self.prompt_path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -228,6 +241,8 @@ class Executor:
     def _validate_call(self, call: ToolCall, spec: PlannerTaskSpec) -> None:
         if call.tool not in spec.allowed_tools:
             raise ValueError(f"tool not allowed by TaskSpec: {call.tool}")
+        if call.tool == FINISH_TOOL and self.task.category == CUSTOM_TASK_CATEGORY:
+            return
         if call.tool not in self.tools.available_tools:
             raise ValueError(f"tool is not ready/enabled: {call.tool}")
 
@@ -517,7 +532,86 @@ class Executor:
                 tool=call.tool,
                 args_summary=args_summary,
             )
-            tool_result = self.tools.call(call.tool, call.args)
+            if call.tool == FINISH_TOOL and self.task.category == CUSTOM_TASK_CATEGORY:
+                used += 1
+                if self.budget is not None:
+                    self.budget.record_tool_step()
+                final_summary = str(call.args.get("summary") or "").strip()
+                if not final_summary:
+                    final_summary = "agent finished without a summary"
+                final_summary = final_summary[:2000]
+                tool_result = ToolResult(
+                    tool=FINISH_TOOL,
+                    ok=True,
+                    output={"status": "finished", "summary": final_summary},
+                )
+                result_event = self.logger.emit(
+                    "tool_result",
+                    agent="executor",
+                    tool=FINISH_TOOL,
+                    result_summary=_truncate(
+                        json.dumps(
+                            {"status": "finished", "summary": final_summary},
+                            ensure_ascii=False,
+                        ),
+                        500,
+                    ),
+                )
+                attempts_results.append(tool_result)
+                attempt = self.kb.add_attempt(
+                    tool=FINISH_TOOL,
+                    args=call.args,
+                    result="finished",
+                    error=None,
+                    evidence_event=result_event.id or "unknown",
+                )
+                self.kb.add_summary(
+                    text=final_summary,
+                    evidence_event=result_event.id or "unknown",
+                )
+                self.logger.emit(
+                    "kb_update",
+                    agent="executor",
+                    result_summary=f"attempt={attempt.id} finish_task recorded",
+                )
+                findings.append(f"finish_task: {final_summary}")
+                return self._make_result(
+                    status="done",
+                    findings=findings,
+                    attempts=attempts_results,
+                    summary=final_summary,
+                    needs_planner=False,
+                    steps_used=used,
+                    totals=totals,
+                    started=started,
+                )
+            denied_reason = ""
+            if self.confirmation_callback is not None:
+                try:
+                    decision = self.confirmation_callback(
+                        call.tool, dict(call.args), args_summary
+                    )
+                except Exception as exc:  # noqa: BLE001 - approval failures deny the call
+                    decision = (False, f"approval callback failed: {exc}")
+                if isinstance(decision, tuple):
+                    allowed = bool(decision[0])
+                    denied_reason = str(decision[1]) if len(decision) > 1 else ""
+                else:
+                    allowed = bool(decision)
+                if not allowed:
+                    tool_result = ToolResult(
+                        tool=call.tool,
+                        ok=False,
+                        error=(
+                            f"approval denied: {denied_reason}"
+                            if denied_reason
+                            else "approval denied by operator"
+                        ),
+                    )
+                else:
+                    tool_result = self.tools.call(call.tool, call.args)
+            else:
+                tool_result = self.tools.call(call.tool, call.args)
             used += 1
             if self.budget is not None:
                 self.budget.record_tool_step()

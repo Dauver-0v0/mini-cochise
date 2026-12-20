@@ -26,13 +26,15 @@ from fastapi.responses import (
     FileResponse,
     JSONResponse,
     PlainTextResponse,
+    Response,
     StreamingResponse,
 )
 from pydantic import BaseModel, ConfigDict, Field
 
 from .analysis import collect_run_metrics, replay_file
-from .assets import AssetExtractor, AssetRegistry
+from .assets import AssetExtractor, AssetObservation, AssetRegistry
 from .controller import run_task
+from .graph import build_session_graph, merge_graphs
 from .lab import (
     ATTACKER_WORKSPACE,
     PROJECT_ROOT,
@@ -43,9 +45,20 @@ from .lab import (
     VmLabEnvironment,
 )
 from .llm_client import LLMClient, LLMConfig
-from .logger import EventLogger
 from .models import Event, TargetSpec, TaskManifest, VerifierSpec
+from .projects import ProjectError
+from .reporting import (
+    build_final_message,
+    build_memory_text,
+    deterministic_answer,
+    generate_project_report,
+    generate_report,
+    save_report,
+)
 from .run_config import RunConfig, RunConfigError
+from .sessions import SessionManager, SessionState
+from .session_store import SessionStore
+from .settings_store import ROLES, SettingsError, SettingsStore
 from .tasks import TASKS_DIR, ManifestError, load_task, load_tasks
 from .tools import TOOL_NAMES, ToolRegistry, is_url_in_scope
 from .tools.registry import (
@@ -54,6 +67,7 @@ from .tools.registry import (
     MAX_SHELL_TIMEOUT_S,
 )
 from .tool_onboarding import GitHubToolService
+from . import __version__
 
 SessionMode = Literal["mock", "live"]
 SessionStatus = Literal["pending", "running", "stopping", "completed", "failed", "stopped"]
@@ -65,7 +79,7 @@ FRONTEND_DIST = PROJECT_ROOT / "web" / "dist"
 _THEMES = {"obsidian", "amber", "mint"}
 _TOKEN_RE = re.compile(r"\b(?:cmd|lfi|upl|audit|proof_db)_[0-9a-f]{8,}\b", re.I)
 _SENSITIVE_KEYS = {"proof", "token", "password", "access_proof", "audit_token"}
-_ASSET_CACHE: dict[Path, tuple[float, AssetRegistry]] = {}
+_ASSET_CACHE: dict[Any, tuple[float, AssetRegistry]] = {}
 _ASSET_CACHE_LOCK = threading.RLock()
 _ASSET_CACHE_TTL_S = 15.0
 
@@ -80,6 +94,16 @@ class CreateSessionRequest(BaseModel):
     scope: list[str] | None = None
     allowed_tools: list[str] | None = None
     max_steps: int | None = Field(default=None, ge=1, le=200)
+    project_id: str | None = None
+    recon: bool | None = None
+    recon_enabled: bool | None = None
+
+
+class RoleAssignmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider_id: str | None = None
+    model: str | None = None
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -87,6 +111,95 @@ class UpdateSettingsRequest(BaseModel):
 
     cache_enabled: bool | None = None
     theme: Literal["obsidian", "amber", "mint"] | None = None
+    default_mode: SessionMode | None = None
+    roles: dict[str, RoleAssignmentRequest] | None = None
+    budgets: dict[str, int | float] | None = None
+    font_scale: float | None = None
+    approval_default: bool | None = None
+
+
+class ProjectCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str | None = None
+    target_url: str | None = None
+    scope: list[str] | None = None
+    instructions: str | None = None
+    roe: dict[str, Any] | None = None
+
+
+class ProjectUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    description: str | None = None
+    target_url: str | None = None
+    scope: list[str] | None = None
+    instructions: str | None = None
+    roe: dict[str, Any] | None = None
+
+
+class MemoryCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    tags: list[str] | None = None
+
+
+class ChatMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+
+
+class ReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pending", "confirmed", "false_positive", "needs_retest"] | None = None
+    notes: str | None = None
+    tags: list[str] | None = None
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str
+
+
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["allow", "deny"]
+    reason: str | None = None
+
+
+class ProviderCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    base_url: str
+    api_key: str = ""
+    models: list[str]
+    api_style: Literal["openai", "litellm"] = "openai"
+    default_model: str | None = None
+
+
+class ProviderUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    models: list[str] | None = None
+    api_style: Literal["openai", "litellm"] | None = None
+    default_model: str | None = None
+
+
+class ProviderTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: str | None = None
 
 
 class GitHubOnboardingRequest(BaseModel):
@@ -95,44 +208,13 @@ class GitHubOnboardingRequest(BaseModel):
     repo_url: str
 
 
-@dataclass
-class SessionState:
-    id: str
-    task_id: str
-    task_title: str
-    mode: SessionMode
-    log_file: Path
-    status: SessionStatus = "pending"
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    started_at: datetime | None = None
-    finished_at: datetime | None = None
-    success: bool = False
-    stop_reason: str = ""
-    summary: str = ""
-    error: str = ""
-    steps_used: int = 0
-    tool_calls: int = 0
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
-    cost: float = 0.0
-    duration_s: float = 0.0
-    events: list[Event] = field(default_factory=list)
-    subscribers: set[asyncio.Queue[Event]] = field(default_factory=set)
-    stop_event: threading.Event = field(default_factory=threading.Event)
-    thread: threading.Thread | None = None
-    lock: threading.RLock = field(default_factory=threading.RLock)
-    custom: bool = False
-    task_manifest: TaskManifest | None = None
-    max_steps: int | None = None
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
+def _event_number(event_id: str | None) -> int:
+    if not event_id or not event_id.startswith("E"):
+        return 0
+    try:
+        return int(event_id[1:])
+    except ValueError:
+        return 0
 
 
 def _json_summary(event: Event) -> dict[str, Any]:
@@ -143,441 +225,6 @@ def _json_summary(event: Event) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return value if isinstance(value, dict) else {}
-
-
-class SessionManager:
-    """Owns in-memory session records and background run threads."""
-
-    def __init__(
-        self,
-        *,
-        tasks_dir: Path | str = TASKS_DIR,
-        log_dir: Path | str = SESSION_LOG_DIR,
-        external_tool_service: GitHubToolService | None = None,
-    ) -> None:
-        self.tasks_dir = Path(tasks_dir).resolve()
-        self.log_dir = Path(log_dir)
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        self.external_tool_service = external_tool_service
-        self.sessions: dict[str, SessionState] = {}
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self._lock = threading.RLock()
-
-    def create(
-        self,
-        task_id: str = "P01",
-        mode: SessionMode = "mock",
-        *,
-        custom_task: TaskManifest | None = None,
-        max_steps: int | None = None,
-    ) -> SessionState:
-        if custom_task is None:
-            try:
-                task = load_task(task_id, self.tasks_dir)
-            except ManifestError as exc:
-                raise ManifestError(f"unknown task: {task_id}") from exc
-        else:
-            task = custom_task
-        session_id = (
-            f"sess-{_utc_now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        )
-        state = SessionState(
-            id=session_id,
-            task_id=task.id,
-            task_title=task.title,
-            mode=mode,
-            log_file=self.log_dir / f"{session_id}.jsonl",
-            status="running",
-            started_at=_utc_now(),
-            custom=custom_task is not None,
-            task_manifest=custom_task,
-            max_steps=max_steps,
-        )
-        with self._lock:
-            self.sessions[session_id] = state
-            thread = threading.Thread(
-                target=self._run,
-                args=(state,),
-                name=f"session-{session_id}",
-                daemon=True,
-            )
-            state.thread = thread
-            thread.start()
-        return state
-
-    def get(self, session_id: str) -> SessionState:
-        with self._lock:
-            state = self.sessions.get(session_id)
-        if state is None:
-            raise KeyError(session_id)
-        return state
-
-    def snapshots(self) -> list[dict[str, Any]]:
-        with self._lock:
-            states = list(self.sessions.values())
-        return [
-            self.snapshot(state, include_events=False)
-            for state in sorted(states, key=lambda item: item.created_at, reverse=True)
-        ]
-
-    def snapshot(self, state: SessionState, *, include_events: bool = True) -> dict[str, Any]:
-        with state.lock:
-            payload: dict[str, Any] = {
-                "id": state.id,
-                "task_id": state.task_id,
-                "task_title": state.task_title,
-                "mode": state.mode,
-                "custom": state.custom,
-                "target": (
-                    state.task_manifest.target.base_url
-                    if state.task_manifest is not None
-                    and state.task_manifest.target is not None
-                    else None
-                ),
-                "status": state.status,
-                "created_at": _iso(state.created_at),
-                "started_at": _iso(state.started_at),
-                "finished_at": _iso(state.finished_at),
-                "success": state.success,
-                "stop_reason": state.stop_reason,
-                "summary": state.summary,
-                "error": state.error,
-                "steps_used": state.steps_used,
-                "tool_calls": state.tool_calls,
-                "prompt_tokens": state.prompt_tokens,
-                "completion_tokens": state.completion_tokens,
-                "total_tokens": state.total_tokens,
-                "cost": state.cost,
-                "duration_s": state.duration_s,
-                "event_count": len(state.events),
-                "log_file": _relative_path(state.log_file),
-            }
-            if include_events:
-                payload["events"] = [
-                    event.model_dump(mode="json") for event in state.events
-                ]
-            return payload
-
-    def subscribe(
-        self, session_id: str
-    ) -> tuple[asyncio.Queue[Event], list[Event], SessionStatus]:
-        state = self.get(session_id)
-        queue: asyncio.Queue[Event] = asyncio.Queue()
-        with state.lock:
-            state.subscribers.add(queue)
-            history = list(state.events)
-            status = state.status
-        return queue, history, status
-
-    def unsubscribe(self, session_id: str, queue: asyncio.Queue[Event]) -> None:
-        try:
-            state = self.get(session_id)
-        except KeyError:
-            return
-        with state.lock:
-            state.subscribers.discard(queue)
-
-    def stop(self, session_id: str) -> SessionState:
-        state = self.get(session_id)
-        with state.lock:
-            if state.status not in TERMINAL_STATUSES:
-                state.stop_event.set()
-                if state.status in {"pending", "running"}:
-                    state.status = "stopping"
-        return state
-
-    def retry(self, session_id: str) -> SessionState:
-        state = self.get(session_id)
-        if state.custom and state.task_manifest is not None:
-            return self.create(
-                custom_task=state.task_manifest,
-                mode=state.mode,
-                max_steps=state.max_steps,
-            )
-        return self.create(task_id=state.task_id, mode=state.mode)
-
-    def _broadcast(self, state: SessionState, event: Event) -> None:
-        with state.lock:
-            subscribers = list(state.subscribers)
-        if self.loop is None:
-            return
-        for queue in subscribers:
-            try:
-                self.loop.call_soon_threadsafe(queue.put_nowait, event)
-            except RuntimeError:
-                return
-
-    def _on_event(self, state: SessionState, event: Event) -> None:
-        with state.lock:
-            state.events.append(event)
-            if event.event == "run_start":
-                state.status = "running"
-            if event.event == "run_end":
-                payload = _json_summary(event)
-                state.success = bool(payload.get("success", False))
-                state.stop_reason = str(payload.get("stop_reason", "unknown"))
-                if state.success:
-                    state.status = "completed"
-                elif state.stop_reason == "stopped":
-                    state.status = "stopped"
-                elif state.custom and state.stop_reason not in {
-                    "config_error",
-                    "llm_error",
-                    "format_error",
-                    "runner_error",
-                }:
-                    # Open-ended detection has no proof verifier. A clean
-                    # terminal stop (budget/planning loop/no-progress) is a
-                    # completed detection run, not a failed proof submission.
-                    state.status = "completed"
-                else:
-                    state.status = "failed"
-                state.finished_at = _utc_now()
-                state.steps_used = int(payload.get("steps_used") or 0)
-                state.total_tokens = int(payload.get("total_tokens") or 0)
-                state.prompt_tokens = int(payload.get("prompt_tokens") or 0)
-                state.completion_tokens = int(payload.get("completion_tokens") or 0)
-                state.cost = float(payload.get("cost") or 0.0)
-                state.duration_s = float(payload.get("duration_s") or 0.0)
-            state.tool_calls = sum(
-                1 for item in state.events if item.event == "tool_call"
-            )
-        self._broadcast(state, event)
-
-    def _run(self, state: SessionState) -> None:
-        try:
-            if state.mode == "mock":
-                self._run_mock(state)
-            else:
-                report = self._run_live(state)
-                with state.lock:
-                    state.success = report.success
-                    state.stop_reason = report.stop_reason
-                    state.summary = report.summary
-                    state.steps_used = report.steps_used
-                    state.tool_calls = report.tool_calls
-                    state.prompt_tokens = report.prompt_tokens
-                    state.completion_tokens = report.completion_tokens
-                    state.total_tokens = report.total_tokens
-                    state.cost = report.cost
-                    state.duration_s = report.duration_s
-                    if state.status not in TERMINAL_STATUSES:
-                        state.status = (
-                            "completed"
-                            if report.success
-                            else "stopped"
-                            if report.stop_reason == "stopped"
-                            else "failed"
-                        )
-                    state.finished_at = state.finished_at or _utc_now()
-        except Exception as exc:
-            with state.lock:
-                state.error = str(exc)
-                state.status = "failed"
-                state.summary = f"session runner failed: {exc}"[:500]
-            self._emit_fallback_end(state, "runner_error")
-        finally:
-            with state.lock:
-                state.finished_at = state.finished_at or _utc_now()
-                if state.status in {"pending", "running", "stopping"}:
-                    state.status = "stopped" if state.stop_event.is_set() else "failed"
-
-    def _run_live(self, state: SessionState) -> Any:
-        task = state.task_manifest or load_task(state.task_id, self.tasks_dir)
-        config_path = PROJECT_ROOT / "configs" / "demo.yaml"
-        try:
-            config = RunConfig.from_yaml(config_path)
-        except RunConfigError:
-            config = RunConfig()
-        if state.max_steps is not None:
-            config = config.with_max_steps(state.max_steps)
-        client = LLMClient(mock=False)
-        tools = ToolRegistry.for_task(
-            task,
-            workspace_dir=ATTACKER_WORKSPACE,
-            tasks_dir=self.tasks_dir,
-            external_service=self.external_tool_service,
-        )
-        return run_task(
-            task,
-            config,
-            client,
-            tools,
-            tasks_dir=self.tasks_dir,
-            log_file=state.log_file,
-            run_id=state.id,
-            on_event=lambda event: self._on_event(state, event),
-            stop_event=state.stop_event,
-        )
-
-    def _pause(self, state: SessionState, seconds: float) -> bool:
-        return state.stop_event.wait(seconds)
-
-    def _run_mock(self, state: SessionState) -> None:
-        task = load_task(state.task_id, self.tasks_dir)
-        started = time.monotonic()
-        logger = EventLogger(
-            state.log_file,
-            state.id,
-            task.id,
-            on_event=lambda event: self._on_event(state, event),
-        )
-        logger.emit(
-            "run_start",
-            agent="controller",
-            result_summary=f"system=B2 task={task.id} mode=mock",
-        )
-
-        def finish(success: bool, stop_reason: str, summary: str) -> None:
-            state.summary = summary
-            duration = round(time.monotonic() - started, 3)
-            state.duration_s = duration
-            logger.emit(
-                "run_end",
-                agent="controller",
-                result_summary=json.dumps(
-                    {
-                        "success": success,
-                        "stop_reason": stop_reason,
-                        "steps_used": 1 if success else 0,
-                        "total_tokens": 0,
-                        "duration_s": duration,
-                    },
-                    ensure_ascii=False,
-                ),
-                duration_ms=int(duration * 1000),
-            )
-
-        if self._pause(state, 0.18):
-            finish(False, "stopped", "mock session stopped before planning")
-            return
-        goal = task.objective or task.title
-        logger.emit(
-            "planner",
-            agent="planner",
-            model="mock/planner",
-            result_summary=json.dumps(
-                {"goal": goal, "allowed_tools": task.allowed_tools},
-                ensure_ascii=False,
-            ),
-        )
-        if self._pause(state, 0.18):
-            finish(False, "stopped", "mock session stopped before execution")
-            return
-        logger.emit(
-            "task_start",
-            agent="controller",
-            args_summary=json.dumps({"goal": goal}, ensure_ascii=False),
-            result_summary=f"round=1 goal={goal[:160]}",
-        )
-        tool = "run_shell" if task.id in {"P07", "P08", "P09", "P10"} else "http_request"
-        args_summary = (
-            json.dumps(
-                {"command": "mock network probe — no command executed"},
-                ensure_ascii=False,
-            )
-            if tool == "run_shell"
-            else json.dumps(
-                {"method": "GET", "url": task.entry},
-                ensure_ascii=False,
-            )
-        )
-        logger.emit("tool_call", agent="executor", tool=tool, args_summary=args_summary)
-        if self._pause(state, 0.24):
-            finish(False, "stopped", "mock session stopped during tool step")
-            return
-        logger.emit(
-            "tool_result",
-            agent="executor",
-            tool=tool,
-            result_summary=json.dumps(
-                {"ok": True, "mock": True, "observation": "simulated surface response"},
-                ensure_ascii=False,
-            ),
-        )
-        logger.emit(
-            "kb_update",
-            agent="executor",
-            result_summary="fact=target surface recorded confidence=high",
-        )
-        if self._pause(state, 0.18):
-            finish(False, "stopped", "mock session stopped before verification")
-            return
-        logger.emit(
-            "tool_call",
-            agent="executor",
-            tool="submit_proof",
-            args_summary=json.dumps({"proof": "<redacted>"}, ensure_ascii=False),
-        )
-        logger.emit(
-            "tool_result",
-            agent="executor",
-            tool="submit_proof",
-            result_summary=json.dumps(
-                {"status": "accepted", "accepted": True, "reason": "mock verifier"},
-                ensure_ascii=False,
-            ),
-        )
-        logger.emit(
-            "verifier",
-            agent="controller",
-            tool="submit_proof",
-            args_summary="source=mock",
-            result_summary="accepted: mock verifier",
-        )
-        logger.emit(
-            "kb_update",
-            agent="controller",
-            result_summary="candidate status=accepted",
-        )
-        logger.emit(
-            "task_end",
-            agent="controller",
-            result_summary="status=done summary=mock session completed",
-        )
-        finish(True, "verifier_accepted", "mock session completed")
-
-    def _emit_fallback_end(self, state: SessionState, stop_reason: str) -> None:
-        try:
-            existing = 0
-            if state.log_file.exists():
-                existing = sum(
-                    1
-                    for line in state.log_file.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                )
-            logger = EventLogger(
-                state.log_file,
-                state.id,
-                state.task_id,
-                on_event=lambda event: self._on_event(state, event),
-            )
-            logger._counter = existing  # keep event ids unique after partial logs
-            logger.emit(
-                "run_end",
-                agent="controller",
-                result_summary=json.dumps(
-                    {
-                        "success": False,
-                        "stop_reason": stop_reason,
-                        "steps_used": state.steps_used,
-                        "total_tokens": state.total_tokens,
-                        "duration_s": state.duration_s,
-                    },
-                    ensure_ascii=False,
-                ),
-            )
-        except Exception:
-            pass
-
-
-def _event_number(event_id: str | None) -> int:
-    if not event_id or not event_id.startswith("E"):
-        return 0
-    try:
-        return int(event_id[1:])
-    except ValueError:
-        return 0
 
 
 def _sse(event: Event) -> str:
@@ -619,7 +266,7 @@ def _display_value(value: Any) -> str:
     return text[:900]
 
 
-def _log_files() -> list[Path]:
+def _log_files(manager: SessionManager | None = None) -> list[Path]:
     files: list[Path] = []
     for directory in (
         PROJECT_ROOT / "logs" / "eval" / "formal",
@@ -628,6 +275,10 @@ def _log_files() -> list[Path]:
     ):
         if directory.is_dir():
             files.extend(sorted(directory.glob("*.jsonl")))
+    if manager is not None and manager.log_dir.is_dir():
+        for path in sorted(manager.log_dir.glob("*.jsonl")):
+            if path not in files:
+                files.append(path)
     return sorted(files, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
@@ -884,7 +535,7 @@ def _save_ui_settings(settings: dict[str, Any]) -> None:
     )
 
 
-def _budgets() -> dict[str, Any]:
+def _budgets(settings_store: SettingsStore | None = None) -> dict[str, Any]:
     defaults = RunConfig()
     raw: Any = {}
     config_path = PROJECT_ROOT / "configs" / "eval.yaml"
@@ -905,41 +556,81 @@ def _budgets() -> dict[str, Any]:
         "compression_token_threshold",
         "compression_interval_rounds",
     )
-    return {
+    budgets = {
         field: run.get(field, getattr(defaults, field))
         for field in fields
     }
+    if settings_store is not None:
+        budgets.update(
+            {
+                key: value
+                for key, value in settings_store.budgets_overrides().items()
+                if key in fields
+            }
+        )
+    return budgets
 
 
-def _settings() -> dict[str, Any]:
+def _settings(manager: SessionManager | None = None) -> dict[str, Any]:
     env_mode = os.environ.get("MINI_COCHISE_MODE", "mock").strip().lower()
     default_mode: SessionMode = "live" if env_mode == "live" else "mock"
-    config = LLMConfig.from_env()
-    models: dict[str, str | None] = {}
-    for role in ("planner", "executor", "compressor"):
+    store = manager.settings_store if manager is not None else None
+    if store is not None:
+        override_mode = store.default_mode_override()
+        if override_mode in {"mock", "live"}:
+            default_mode = override_mode  # type: ignore[assignment]
+        models = store.resolved_models()
+        api_key_configured = store.api_key_configured()
+        live_configured = store.live_configured()
+    else:
+        config = LLMConfig.from_env()
+        models = {}
+        for role in ("planner", "executor", "compressor"):
+            try:
+                models[role] = config.model_for(role)  # type: ignore[arg-type]
+            except Exception:
+                models[role] = None
         try:
-            models[role] = config.model_for(role)  # type: ignore[arg-type]
+            api_key_configured = bool(config.api_key_value())
         except Exception:
-            models[role] = None
-    try:
-        api_key_configured = bool(config.api_key_value())
-    except Exception:
-        api_key_configured = False
-    live_configured = bool(api_key_configured and all(models.values()))
+            api_key_configured = False
+        live_configured = bool(api_key_configured and all(models.values()))
     preferences = _load_ui_settings()
-    return {
+    payload: dict[str, Any] = {
         "default_mode": default_mode,
         "models": models,
         "live_configured": live_configured,
         "api_key_configured": api_key_configured,
         "mock_available": True,
-        "budgets": _budgets(),
+        "budgets": _budgets(store),
         "cache_enabled": preferences["cache_enabled"],
         "theme": preferences["theme"],
         "settings_source": _relative_path(UI_SETTINGS_PATH),
         "config_source": "configs/eval.yaml#run",
-        "api_version": "0.1.0",
+        "api_version": __version__,
     }
+    if store is not None:
+        public = store.public()
+        payload.update(
+            {
+                "providers": public["providers"],
+                "roles": public["roles"],
+                "font_scale": public["font_scale"],
+                "approval_default": public["approval_default"],
+            }
+        )
+    else:
+        payload.update(
+            {
+                "providers": [],
+                "roles": {
+                    role: {"provider_id": None, "model": None} for role in ROLES
+                },
+                "font_scale": 1.0,
+                "approval_default": False,
+            }
+        )
+    return payload
 
 
 def _attacker_health() -> tuple[bool, str]:
@@ -1246,16 +937,40 @@ def _knowledge(query: str = "") -> dict[str, Any]:
     return {"notes": facts, "total": total, "query": query}
 
 
-def _asset_registry() -> AssetRegistry:
+def _asset_registry(manager: SessionManager | None = None) -> AssetRegistry:
     now = time.monotonic()
-    key = Path(ASSET_REGISTRY_PATH)
+    log_files = _log_files(manager)
+    extra_observations: list[AssetObservation] = []
+    extra_scopes: list[str] = []
+    if manager is not None:
+        extra_observations, extra_scopes = manager.custom_asset_inputs()
+    signature = tuple(
+        (str(path), path.stat().st_mtime_ns, path.stat().st_size)
+        for path in log_files[:200]
+    )
+    key: Any = (
+        str(Path(ASSET_REGISTRY_PATH)),
+        signature,
+        tuple(sorted(extra_scopes)),
+        tuple(
+            sorted(
+                (str(item.host), tuple(item.ports), tuple(item.evidence_ids))
+                for item in extra_observations
+            )
+        ),
+    )
     with _ASSET_CACHE_LOCK:
         cached = _ASSET_CACHE.get(key)
     if cached is not None and now - cached[0] < _ASSET_CACHE_TTL_S:
         return cached[1]
     registry = AssetRegistry(ASSET_REGISTRY_PATH)
     extractor = AssetExtractor(TASKS_DIR)
-    extractor.sync(registry, log_files=_log_files())
+    extractor.sync(
+        registry,
+        log_files=log_files,
+        extra_observations=extra_observations,
+        extra_scopes=extra_scopes,
+    )
     with _ASSET_CACHE_LOCK:
         _ASSET_CACHE[key] = (time.monotonic(), registry)
     return registry
@@ -1343,10 +1058,21 @@ def _custom_task_from_request(
 def create_app(
     manager: SessionManager | None = None,
     tool_service: GitHubToolService | None = None,
+    completion_fn: Any | None = None,
+    ask_completion_fn: Any | None = None,
 ) -> FastAPI:
     tool_svc = tool_service or GitHubToolService()
-    mgr = manager or SessionManager(external_tool_service=tool_svc)
+    mgr = manager or SessionManager(
+        external_tool_service=tool_svc,
+        completion_fn=completion_fn,
+        ask_completion_fn=ask_completion_fn,
+    )
     mgr.external_tool_service = tool_svc
+    if completion_fn is not None:
+        mgr.completion_fn = completion_fn
+        mgr.settings_store.completion_fn = completion_fn
+    if ask_completion_fn is not None:
+        mgr.ask_completion_fn = ask_completion_fn
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -1431,16 +1157,79 @@ def create_app(
     @app.post("/api/sessions", status_code=201)
     async def create_session(request: CreateSessionRequest | None = None) -> dict[str, Any]:
         payload = request or CreateSessionRequest()
+        project: dict[str, Any] | None = None
         try:
-            if payload.target_url:
-                custom_task = _custom_task_from_request(payload, tool_svc)
+            if payload.project_id:
+                try:
+                    project = mgr.projects.get(payload.project_id)
+                except (KeyError, ProjectError) as exc:
+                    raise HTTPException(
+                        status_code=404, detail="project not found"
+                    ) from exc
+            target_url = (payload.target_url or "").strip() or None
+            instructions = payload.instructions
+            scope = payload.scope
+            if project is not None:
+                if not target_url:
+                    target_url = (project.get("target_url") or "").strip() or None
+                if instructions is None or not str(instructions).strip():
+                    instructions = project.get("instructions") or None
+                if not scope:
+                    scope = project.get("scope") or None
+            if target_url:
+                merged = payload.model_copy(
+                    update={
+                        "target_url": target_url,
+                        "instructions": instructions,
+                        "scope": scope,
+                    }
+                )
+                custom_task = _custom_task_from_request(merged, tool_svc)
+                requested_recon = (
+                    payload.recon
+                    if payload.recon is not None
+                    else payload.recon_enabled
+                )
+                recon_enabled = (
+                    requested_recon
+                    if requested_recon is not None
+                    else bool(mgr.recon_default)
+                )
+                request_meta = {
+                    "task_id": custom_task.id,
+                    "mode": payload.mode,
+                    "target_url": target_url,
+                    "instructions": instructions,
+                    "scope": custom_task.scope,
+                    "allowed_tools": payload.allowed_tools,
+                    "max_steps": payload.max_steps,
+                    "project_id": project["id"] if project else payload.project_id,
+                    "recon": recon_enabled,
+                }
                 state = mgr.create(
                     custom_task=custom_task,
                     mode=payload.mode,
                     max_steps=payload.max_steps,
+                    project=project,
+                    request_meta=request_meta,
+                    roe=(project.get("roe") if project else None),
+                    recon_enabled=recon_enabled,
                 )
             else:
-                state = mgr.create(task_id=payload.task_id, mode=payload.mode)
+                request_meta = {
+                    "task_id": payload.task_id,
+                    "mode": payload.mode,
+                    "project_id": project["id"] if project else payload.project_id,
+                    "instructions": instructions,
+                    "scope": scope,
+                }
+                state = mgr.create(
+                    task_id=payload.task_id,
+                    mode=payload.mode,
+                    project=project,
+                    request_meta=request_meta,
+                    roe=(project.get("roe") if project else None),
+                )
         except ManifestError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1448,8 +1237,8 @@ def create_app(
         return mgr.snapshot(state, include_events=False)
 
     @app.get("/api/sessions")
-    def list_sessions() -> dict[str, Any]:
-        return {"sessions": mgr.snapshots()}
+    def list_sessions(project_id: str | None = None) -> dict[str, Any]:
+        return {"sessions": mgr.snapshots(project_id=project_id)}
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict[str, Any]:
@@ -1474,6 +1263,99 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="session not found") from exc
         return mgr.snapshot(state, include_events=False)
+
+    @app.post("/api/sessions/{session_id}/message")
+    def post_session_message(
+        session_id: str, request: ChatMessageRequest
+    ) -> dict[str, Any]:
+        try:
+            return mgr.message(session_id, request.content)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/graph")
+    def session_graph(session_id: str) -> dict[str, Any]:
+        try:
+            return mgr.session_graph(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+
+    @app.get("/api/sessions/{session_id}/report")
+    def session_report(session_id: str) -> dict[str, Any]:
+        try:
+            return mgr.generate_session_report(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+
+    @app.get("/api/sessions/{session_id}/report.md")
+    def session_report_markdown(session_id: str) -> Response:
+        try:
+            report = mgr.generate_session_report(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        return Response(
+            content=str(report.get("markdown") or ""),
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="mini-cochise-{session_id}-report.md"'
+                )
+            },
+        )
+
+    @app.put("/api/sessions/{session_id}/review")
+    def put_session_review(
+        session_id: str, request: ReviewRequest
+    ) -> dict[str, Any]:
+        try:
+            review = mgr.set_review(
+                session_id,
+                status=request.status,
+                notes=request.notes,
+                tags=request.tags,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        return {"review": review}
+
+    @app.post("/api/sessions/{session_id}/ask")
+    def ask_session(session_id: str, request: AskRequest) -> dict[str, Any]:
+        try:
+            return mgr.ask(session_id, request.question)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/approvals")
+    def list_approvals(session_id: str) -> dict[str, Any]:
+        try:
+            state = mgr.get(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        with state.lock:
+            return {"approvals": [dict(item) for item in state.approvals]}
+
+    @app.post("/api/sessions/{session_id}/approvals/{approval_id}")
+    def decide_session_approval(
+        session_id: str,
+        approval_id: str,
+        request: ApprovalDecisionRequest,
+    ) -> dict[str, Any]:
+        try:
+            state = mgr.get(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        try:
+            return mgr.decide_approval(
+                state, approval_id, request.decision, request.reason or ""
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="approval not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/sessions/{session_id}/events")
     async def session_events(session_id: str, request: Request) -> StreamingResponse:
@@ -1506,6 +1388,8 @@ def create_app(
                         yield chunk
                     if event.event == "run_end":
                         return
+                if status in TERMINAL_STATUSES:
+                    return
                 while True:
                     if await request.is_disconnected():
                         return
@@ -1581,19 +1465,19 @@ def create_app(
 
     @app.get("/api/assets")
     def assets() -> dict[str, Any]:
-        return {"assets": _asset_registry().list()}
+        return {"assets": _asset_registry(mgr).list()}
 
     @app.get("/api/assets/{asset_id}")
     def asset(asset_id: str) -> dict[str, Any]:
         try:
-            return _asset_registry().get(asset_id)
+            return _asset_registry(mgr).get(asset_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="asset not found") from exc
 
     @app.get("/api/assets/{asset_id}/graph")
     def asset_graph(asset_id: str) -> dict[str, Any]:
         try:
-            return _asset_registry().graph(
+            return _asset_registry(mgr).graph(
                 asset_id, kb_facts=_knowledge()["notes"]
             )
         except KeyError as exc:
@@ -1639,7 +1523,7 @@ def create_app(
 
     @app.get("/api/settings")
     def settings() -> dict[str, Any]:
-        return _settings()
+        return _settings(mgr)
 
     @app.put("/api/settings")
     def update_settings(request: UpdateSettingsRequest) -> dict[str, Any]:
@@ -1648,8 +1532,193 @@ def create_app(
             current["cache_enabled"] = request.cache_enabled
         if request.theme is not None:
             current["theme"] = request.theme
-        _save_ui_settings(current)
-        return _settings()
+        if request.cache_enabled is not None or request.theme is not None:
+            _save_ui_settings(current)
+        store = mgr.settings_store
+        try:
+            if request.default_mode is not None:
+                store.set_default_mode(request.default_mode)
+            if request.roles is not None:
+                store.update_roles(
+                    {
+                        role: assignment.model_dump(mode="json")
+                        for role, assignment in request.roles.items()
+                    }
+                )
+            if request.budgets is not None:
+                store.set_budgets(request.budgets)
+            if request.font_scale is not None:
+                store.set_font_scale(request.font_scale)
+            if request.approval_default is not None:
+                store.set_approval_default(request.approval_default)
+        except (SettingsError, ProjectError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _settings(mgr)
+
+    # ------------------------------------------------------------------ projects
+    def _project_or_404(project_id: str) -> dict[str, Any]:
+        try:
+            return mgr.projects.get(project_id)
+        except (KeyError, ProjectError) as exc:
+            raise HTTPException(status_code=404, detail="project not found") from exc
+
+    @app.get("/api/projects")
+    def list_projects() -> dict[str, Any]:
+        return {
+            "projects": [
+                mgr.project_view(project) for project in mgr.projects.list()
+            ]
+        }
+
+    @app.post("/api/projects", status_code=201)
+    def create_project(request: ProjectCreateRequest) -> dict[str, Any]:
+        roe_payload = dict(request.roe or {})
+        if (
+            "require_confirmation" not in roe_payload
+            and mgr.settings_store.approval_default()
+        ):
+            roe_payload["require_confirmation"] = True
+        try:
+            project = mgr.projects.create(
+                name=request.name,
+                description=request.description or "",
+                target_url=request.target_url or "",
+                scope=request.scope,
+                instructions=request.instructions or "",
+                roe=roe_payload or None,
+            )
+        except ProjectError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return mgr.project_view(project)
+
+    @app.get("/api/projects/{project_id}")
+    def get_project(project_id: str) -> dict[str, Any]:
+        project = _project_or_404(project_id)
+        return mgr.project_view(project, include_memory=True)
+
+    @app.put("/api/projects/{project_id}")
+    def update_project(
+        project_id: str, request: ProjectUpdateRequest
+    ) -> dict[str, Any]:
+        _project_or_404(project_id)
+        changes = request.model_dump(exclude_unset=True)
+        try:
+            project = mgr.projects.update(project_id, changes)
+        except (KeyError, ProjectError) as exc:
+            if isinstance(exc, KeyError):
+                raise HTTPException(status_code=404, detail="project not found") from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return mgr.project_view(project)
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str) -> dict[str, Any]:
+        _project_or_404(project_id)
+        if not mgr.projects.delete(project_id):
+            raise HTTPException(status_code=404, detail="project not found")
+        return {"deleted": True}
+
+    @app.get("/api/projects/{project_id}/sessions")
+    def project_sessions(project_id: str) -> dict[str, Any]:
+        _project_or_404(project_id)
+        return {"sessions": mgr.snapshots(project_id=project_id)}
+
+    @app.get("/api/projects/{project_id}/memory")
+    def project_memory(project_id: str) -> dict[str, Any]:
+        _project_or_404(project_id)
+        try:
+            return {"memory": mgr.projects.list_memory(project_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="project not found") from exc
+
+    @app.post("/api/projects/{project_id}/memory", status_code=201)
+    def add_project_memory(
+        project_id: str, request: MemoryCreateRequest
+    ) -> dict[str, Any]:
+        _project_or_404(project_id)
+        try:
+            return mgr.projects.add_memory(
+                project_id, text=request.text, tags=request.tags
+            )
+        except (KeyError, ProjectError) as exc:
+            if isinstance(exc, KeyError):
+                raise HTTPException(status_code=404, detail="project not found") from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/projects/{project_id}/memory/{memory_id}")
+    def delete_project_memory(project_id: str, memory_id: str) -> dict[str, Any]:
+        _project_or_404(project_id)
+        try:
+            deleted = mgr.projects.delete_memory(project_id, memory_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="project not found") from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail="memory item not found")
+        return {"deleted": True}
+
+    @app.get("/api/projects/{project_id}/graph")
+    def project_graph(project_id: str) -> dict[str, Any]:
+        try:
+            return mgr.project_graph(project_id)
+        except (KeyError, ProjectError) as exc:
+            raise HTTPException(status_code=404, detail="project not found") from exc
+
+    @app.get("/api/projects/{project_id}/report")
+    def project_report(project_id: str) -> dict[str, Any]:
+        try:
+            return mgr.project_report(project_id)
+        except (KeyError, ProjectError) as exc:
+            raise HTTPException(status_code=404, detail="project not found") from exc
+
+    # ------------------------------------------------------------------ providers
+    @app.get("/api/providers")
+    def list_providers() -> dict[str, Any]:
+        return {"providers": mgr.settings_store.list_providers()}
+
+    @app.post("/api/providers", status_code=201)
+    def create_provider(request: ProviderCreateRequest) -> dict[str, Any]:
+        try:
+            return mgr.settings_store.create_provider(
+                name=request.name,
+                base_url=request.base_url,
+                api_key=request.api_key or "",
+                models=request.models,
+                api_style=request.api_style,
+                default_model=request.default_model,
+            )
+        except SettingsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/providers/{provider_id}")
+    def update_provider(
+        provider_id: str, request: ProviderUpdateRequest
+    ) -> dict[str, Any]:
+        fields = request.model_dump(exclude_unset=True)
+        try:
+            return mgr.settings_store.update_provider(provider_id, **fields)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="provider not found") from exc
+        except SettingsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/providers/{provider_id}")
+    def delete_provider(provider_id: str) -> dict[str, Any]:
+        try:
+            mgr.settings_store.delete_provider(provider_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="provider not found") from exc
+        return {"deleted": True}
+
+    @app.post("/api/providers/{provider_id}/test")
+    def test_provider(
+        provider_id: str, request: ProviderTestRequest | None = None
+    ) -> dict[str, Any]:
+        payload = request or ProviderTestRequest()
+        try:
+            return mgr.settings_store.test_provider(
+                provider_id, model=payload.model
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="provider not found") from exc
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def frontend_fallback(full_path: str) -> Any:

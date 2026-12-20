@@ -82,11 +82,22 @@ class LLMCallRecord(StrictModel):
     duration_ms: int = 0
 
 
+class RoleLLMConfig(StrictModel):
+    """Per-role provider override (model, base_url, key, API style)."""
+
+    model: str = Field(min_length=1)
+    base_url: str | None = None
+    api_key: SecretStr | None = None
+    api_style: Literal["openai", "litellm"] = "openai"
+
+
 class LLMConfig(StrictModel):
     planner_model: str | None = None
     executor_model: str | None = None
     compressor_model: str | None = None
     api_key: SecretStr | None = None
+    base_url: str | None = None
+    role_configs: dict[str, RoleLLMConfig] = Field(default_factory=dict)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "LLMConfig":
@@ -104,9 +115,16 @@ class LLMConfig(StrictModel):
             executor_model=_get("EXECUTOR_MODEL"),
             compressor_model=_get("COMPRESSOR_MODEL"),
             api_key=SecretStr(raw_key) if raw_key else None,
+            base_url=_get("LITELLM_BASE_URL"),
         )
 
+    def role_config(self, role: LLMRole) -> RoleLLMConfig | None:
+        return self.role_configs.get(role)
+
     def model_for(self, role: LLMRole) -> str:
+        override = self.role_config(role)
+        if override is not None and override.model:
+            return override.model
         field_name, env_name = _ROLE_ENV[role]
         model = getattr(self, field_name)
         if not model:
@@ -122,6 +140,26 @@ class LLMConfig(StrictModel):
                 "LITELLM_API_KEY is not set; configure it in the environment or .env"
             )
         return key
+
+    def api_key_for(self, role: LLMRole) -> str:
+        override = self.role_config(role)
+        if override is not None and override.api_key is not None:
+            key = override.api_key.get_secret_value().strip()
+            if key and key != "your-key":
+                return key
+        return self.api_key_value()
+
+    def base_url_for(self, role: LLMRole) -> str | None:
+        override = self.role_config(role)
+        if override is not None and override.base_url:
+            return override.base_url
+        return self.base_url
+
+    def api_style_for(self, role: LLMRole) -> Literal["openai", "litellm"]:
+        override = self.role_config(role)
+        if override is not None:
+            return override.api_style
+        return "litellm"
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
@@ -285,13 +323,23 @@ class LLMClient:
             )
         else:
             model = self.config.model_for(role)
-            api_key = self.config.api_key_value()
+            api_key = self.config.api_key_for(role)
+            base_url = self.config.base_url_for(role)
+            call_model = model
+            if (
+                base_url
+                and self.config.api_style_for(role) == "openai"
+                and "/" not in model
+            ):
+                call_model = f"openai/{model}"
             call_kwargs: dict[str, Any] = {
-                "model": model,
+                "model": call_model,
                 "messages": normalized,
                 "api_key": api_key,
                 "temperature": temperature,
             }
+            if base_url:
+                call_kwargs["base_url"] = base_url
             if max_tokens is not None:
                 call_kwargs["max_tokens"] = max_tokens
             if response_format is not None:

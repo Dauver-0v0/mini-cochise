@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event as ThreadEvent
-from typing import Callable
+from typing import Any, Callable
 
 from pydantic import Field
 
@@ -23,6 +23,7 @@ from .logger import EventLogger
 from .models import Event, StrictModel, TaskManifest
 from .planner import Planner, PlannerBudget, PlannerResult
 from .run_config import RunConfig
+from .storage import redact_text, redact_value
 from .tasks import TASKS_DIR, ManifestError
 from .tools import ToolRegistry
 from .verifier import verify
@@ -30,6 +31,7 @@ from .verifier import verify
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REPEAT_CALL_LIMIT = 3
 NO_PROGRESS_LIMIT = 3
+CUSTOM_TASK_CATEGORY = "custom-red-team"
 
 
 class ControllerError(RuntimeError):
@@ -100,6 +102,11 @@ class Controller:
         tasks_dir: Path | str = TASKS_DIR,
         verifier_fn: Callable[..., object] = verify,
         stop_event: ThreadEvent | None = None,
+        project_memory: list[dict[str, Any]] | None = None,
+        confirmation_callback: Callable[[str, dict[str, Any], str], Any] | None = None,
+        operator_message_source: Callable[[], list[dict[str, Any]]] | None = None,
+        chat_history: list[dict[str, Any]] | None = None,
+        recon_enabled: bool = False,
     ) -> None:
         self.task = task
         self.config = config
@@ -125,10 +132,16 @@ class Controller:
             logger=logger,
             budget=self.budget,
             stop_event=stop_event,
+            confirmation_callback=confirmation_callback,
         )
         self.compressor = compressor or Compressor(client)
         self.verifier_fn = verifier_fn
         self.stop_event = stop_event
+        self.project_memory = list(project_memory or [])
+        self.confirmation_callback = confirmation_callback
+        self.operator_message_source = operator_message_source
+        self.chat_history = list(chat_history or [])
+        self.recon_enabled = recon_enabled
         self._verified_candidates: set[str] = set()
         self._call_counts: dict[str, int] = {}
         self._attempt_cursor = 0
@@ -139,30 +152,148 @@ class Controller:
 
     def _planner_context(self) -> dict[str, object]:
         if self.compressed_context is None:
-            return self.kb.planner_context(goal=self.task.description)
-        compressed = self.compressed_context
-        return {
-            "goal": self.task.description,
-            "recent_summaries": [
-                summary.model_dump() for summary in self.kb.recent_summaries(3)
-            ],
-            "verified_facts": [fact.model_dump() for fact in compressed.facts],
-            "failed_attempts": [
-                attempt.model_dump() for attempt in compressed.failed_attempts
-            ],
-            "next_hints": compressed.next_hints,
-            "open_questions": compressed.open_questions,
-            "candidate_proofs": [
-                {"status": candidate.status, "source": candidate.source}
-                for candidate in self.kb.candidate_proofs
-            ],
-            "counts": {
-                "facts": len(compressed.facts),
-                "attempts": len(self.kb.attempts),
-                "candidate_proofs": len(self.kb.candidate_proofs),
-                "summaries": len(self.kb.summaries),
-            },
-        }
+            context: dict[str, object] = self.kb.planner_context(
+                goal=self.task.description
+            )
+        else:
+            compressed = self.compressed_context
+            context = {
+                "goal": self.task.description,
+                "recent_summaries": [
+                    summary.model_dump() for summary in self.kb.recent_summaries(3)
+                ],
+                "verified_facts": [fact.model_dump() for fact in compressed.facts],
+                "failed_attempts": [
+                    attempt.model_dump() for attempt in compressed.failed_attempts
+                ],
+                "next_hints": compressed.next_hints,
+                "open_questions": compressed.open_questions,
+                "candidate_proofs": [
+                    {"status": candidate.status, "source": candidate.source}
+                    for candidate in self.kb.candidate_proofs
+                ],
+                "counts": {
+                    "facts": len(compressed.facts),
+                    "attempts": len(self.kb.attempts),
+                    "candidate_proofs": len(self.kb.candidate_proofs),
+                    "summaries": len(self.kb.summaries),
+                },
+            }
+        if self.project_memory:
+            context["project_memory"] = self.project_memory[-15:]
+        operator_messages = [
+            fact.value
+            for fact in self.kb.facts
+            if fact.type == "operator_message"
+        ][-10:]
+        if operator_messages:
+            context["operator_messages"] = operator_messages
+        if self.chat_history:
+            context["chat_history"] = self.chat_history[-10:]
+        return context
+
+    def _drain_operator_messages(self) -> None:
+        if self.operator_message_source is None:
+            return
+        try:
+            items = self.operator_message_source()
+        except Exception:
+            items = []
+        for item in items or []:
+            if isinstance(item, dict):
+                content = str(item.get("content") or "").strip()
+                event_id = str(item.get("event_id") or "") or "operator"
+            else:
+                content = str(item or "").strip()
+                event_id = "operator"
+            if not content:
+                continue
+            self.kb.add_fact(
+                type="operator_message",
+                value=content[:1000],
+                evidence_event=event_id,
+                confidence=1.0,
+            )
+
+    def _run_recon(self) -> None:
+        """Deterministic scoped HTTP probe before the first Planner round."""
+
+        if not self.recon_enabled or self.task.target is None:
+            return
+        url = self.task.entry or (self.task.target.base_url.rstrip("/") + "/")
+        method = "HEAD"
+        self.logger.emit(
+            "recon_start",
+            agent="system",
+            tool="http_request",
+            args_summary=json.dumps({"method": method, "url": url}, ensure_ascii=False),
+            result_summary="deterministic recon before first planner round",
+        )
+        result = None
+        try:
+            result = self.tools.http_request("HEAD", url)
+            status = (
+                result.output.get("status_code")
+                if result is not None
+                and result.ok
+                and isinstance(result.output, dict)
+                else None
+            )
+            if result is None or not result.ok or status in (405, 501):
+                method = "GET"
+                alt = self.tools.http_request("GET", url)
+                if alt is not None and (alt.ok or result is None or not result.ok):
+                    result = alt
+        except Exception as exc:  # noqa: BLE001 - recon failure must not abort the run
+            from .models import ToolResult
+
+            result = ToolResult(
+                tool="http_request",
+                ok=False,
+                error=f"recon failed: {exc}",
+            )
+        if result is not None and result.ok and isinstance(result.output, dict):
+            output = result.output
+            headers = output.get("headers") if isinstance(output.get("headers"), dict) else {}
+            interesting = {
+                str(key).lower(): str(headers[key])
+                for key in headers
+                if str(key).lower()
+                in {"server", "x-powered-by", "content-type", "location"}
+            }
+            payload: dict[str, Any] = {
+                "ok": True,
+                "method": method,
+                "url": str(output.get("url") or url),
+                "status_code": output.get("status_code"),
+                "headers": interesting,
+                "body_preview": str(output.get("body") or "")[:300],
+            }
+            payload = redact_value(payload)
+            ok = True
+        else:
+            error = result.error if result is not None else "no recon result"
+            payload = {
+                "ok": False,
+                "method": method,
+                "url": url,
+                "error": redact_text(str(error))[:300],
+            }
+            ok = False
+        result_event = self.logger.emit(
+            "recon_result",
+            agent="system",
+            tool="http_request",
+            args_summary=json.dumps({"method": method, "url": url}, ensure_ascii=False),
+            result_summary=json.dumps(payload, ensure_ascii=False)[:1000],
+        )
+        self.kb.add_fact(
+            type="recon" if ok else "recon_error",
+            value=payload,
+            evidence_event=result_event.id or "unknown",
+            confidence=0.85 if ok else 0.3,
+        )
+        self._persist()
 
     def _context_tokens(self) -> int:
         return estimate_tokens(
@@ -308,6 +439,11 @@ class Controller:
                 f"mode={'mock' if self.client.mock else 'live'}"
             ),
         )
+        if self.recon_enabled:
+            try:
+                self._run_recon()
+            except Exception:
+                pass
         success = False
         stop_reason = "max_planner_rounds"
         summary = "planner round limit reached"
@@ -323,6 +459,7 @@ class Controller:
                 summary = f"budget exhausted: {exhausted}"
                 break
 
+            self._drain_operator_messages()
             self._maybe_compress(completed_rounds=self.budget.planner_rounds)
             self.budget.record_planner_round()
             planner_budget = PlannerBudget(
@@ -414,6 +551,14 @@ class Controller:
                 stop_reason = "verifier_accepted"
                 summary = "verifier accepted a candidate proof"
                 break
+            if (
+                self.task.category == CUSTOM_TASK_CATEGORY
+                and result.status == "done"
+                and not result.needs_planner
+            ):
+                stop_reason = "agent_finished"
+                summary = result.summary or "agent finished the detection"
+                break
             stagnation = self._check_stagnation()
             if stagnation is not None:
                 stop_reason = stagnation
@@ -434,6 +579,13 @@ class Controller:
 
         duration_s = round(self.budget.elapsed_s(), 3)
         self._persist()
+        self.logger.emit(
+            "assistant_message",
+            agent="system",
+            result_summary=json.dumps(
+                {"content": redact_text(summary)[:1500]}, ensure_ascii=False
+            ),
+        )
         self.logger.emit(
             "run_end",
             agent="controller",
@@ -479,6 +631,12 @@ def run_task(
     run_id: str | None = None,
     on_event: Callable[[Event], None] | None = None,
     stop_event: ThreadEvent | None = None,
+    event_logger: EventLogger | None = None,
+    project_memory: list[dict[str, Any]] | None = None,
+    confirmation_callback: Callable[[str, dict[str, Any], str], Any] | None = None,
+    operator_message_source: Callable[[], list[dict[str, Any]]] | None = None,
+    chat_history: list[dict[str, Any]] | None = None,
+    recon_enabled: bool = False,
 ) -> RunReport:
     run_id = run_id or make_run_id()
     log_path = (
@@ -486,7 +644,7 @@ def run_task(
         if log_file is not None
         else PROJECT_ROOT / "logs" / f"{run_id}.jsonl"
     )
-    logger = EventLogger(log_path, run_id, task.id, on_event=on_event)
+    logger = event_logger or EventLogger(log_path, run_id, task.id, on_event=on_event)
     kb = KnowledgeBase(run_id=run_id, task_id=task.id)
     run_dir = log_path.parent / log_path.stem
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -508,5 +666,10 @@ def run_task(
         run_dir=run_dir,
         tasks_dir=tasks_dir,
         stop_event=stop_event,
+        project_memory=project_memory,
+        confirmation_callback=confirmation_callback,
+        operator_message_source=operator_message_source,
+        chat_history=chat_history,
+        recon_enabled=recon_enabled,
     )
     return controller.run()

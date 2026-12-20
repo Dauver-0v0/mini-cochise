@@ -1,3 +1,8 @@
+/**
+ * Mini Cochise 0.5.0 API client + shared types.
+ * Field names follow docs/0.5.0-api-contract.md strictly.
+ */
+
 export type SessionMode = "mock" | "live";
 export type SessionStatus =
   | "pending"
@@ -6,6 +11,76 @@ export type SessionStatus =
   | "completed"
   | "failed"
   | "stopped";
+export type ThemeName = "obsidian" | "amber" | "mint";
+export type ApiStyle = "openai" | "litellm";
+export type GraphNodeType =
+  | "asset"
+  | "host"
+  | "port"
+  | "service"
+  | "endpoint"
+  | "finding"
+  | "evidence"
+  | "kb";
+
+/* ------------------------------------------------------------------ */
+/* Projects                                                            */
+/* ------------------------------------------------------------------ */
+
+export interface RoePolicy {
+  require_confirmation: boolean;
+  confirm_tools: string[];
+  notes: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  text: string;
+  tags: string[];
+  source_session_id?: string | null;
+  created_at: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  target_url: string;
+  scope: string[];
+  instructions: string;
+  roe: RoePolicy;
+  created_at: string;
+  updated_at: string;
+  session_count: number;
+  last_session_id: string | null;
+  memory_count: number;
+}
+
+export interface ProjectDetail extends Project {
+  memory: MemoryItem[];
+}
+
+export interface ProjectCreateInput {
+  name: string;
+  description?: string;
+  target_url?: string;
+  scope?: string[];
+  instructions?: string;
+  roe?: RoePolicy;
+}
+
+export interface ProjectUpdateInput {
+  name?: string;
+  description?: string;
+  target_url?: string;
+  scope?: string[];
+  instructions?: string;
+  roe?: RoePolicy;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sessions                                                            */
+/* ------------------------------------------------------------------ */
 
 export interface ApiEvent {
   id: string | null;
@@ -24,6 +99,32 @@ export interface ApiEvent {
   result_summary?: string | null;
   before_tokens?: number | null;
   after_tokens?: number | null;
+  content?: string | null;
+  message?: string | null;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  ts: string;
+  kind?: "chat" | "notice" | "final";
+}
+
+export interface ApprovalItem {
+  id: string;
+  tool: string;
+  args_summary: string;
+  ts: string;
+  status: "pending" | "allowed" | "denied";
+  reason?: string;
+}
+
+export interface ReviewState {
+  status: "pending" | "confirmed" | "false_positive" | "needs_retest";
+  notes: string;
+  tags: string[];
+  updated_at?: string;
 }
 
 export interface SessionRecord {
@@ -50,29 +151,184 @@ export interface SessionRecord {
   duration_s: number;
   event_count: number;
   events?: ApiEvent[];
+  /* 0.5.0 additions */
+  project_id?: string | null;
+  project_name?: string | null;
+  instructions?: string;
+  scope?: string[];
+  messages?: ChatMessage[];
+  approvals?: ApprovalItem[];
+  review?: ReviewState;
+  report_available?: boolean;
+  parent_session_id?: string | null;
 }
 
-export interface ApiSettings {
+export interface SessionCreateInput {
+  task_id?: string;
+  mode: SessionMode;
+  project_id?: string;
+  target_url?: string;
+  instructions?: string;
+  scope?: string[];
+  allowed_tools?: string[];
+  max_steps?: number;
+}
+
+export interface MessageResponse {
+  queued: boolean;
+  follow_up: boolean;
+  message?: ChatMessage;
+  session: SessionRecord;
+}
+
+export interface ReviewPatch {
+  status?: ReviewState["status"];
+  notes?: string;
+  tags?: string[];
+}
+
+export interface AskResponse {
+  answer: string;
+  model?: string;
+  used_model: boolean;
+}
+
+/* ------------------------------------------------------------------ */
+/* Graph / Report                                                      */
+/* ------------------------------------------------------------------ */
+
+export interface GraphCommand {
+  label: string;
+  prompt: string;
+}
+
+export interface GraphNode {
+  id: string;
+  type: GraphNodeType;
+  label: string;
+  meta?: unknown;
+  details?: string;
+  evidence_ids?: string[];
+  commands?: GraphCommand[];
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  relation: string;
+}
+
+export interface Graph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  stats: Record<string, number>;
+}
+
+export interface ReportStats {
+  steps: number;
+  tool_calls: number;
+  events: number;
+  assets: number;
+  findings: number;
+  tokens: number;
+  duration_s: number;
+}
+
+export interface Report {
+  session_id: string;
+  project_id?: string | null;
+  title: string;
+  generated_at: string;
+  markdown: string;
+  stats: ReportStats;
+  findings: string[];
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings / providers                                                */
+/* ------------------------------------------------------------------ */
+
+export interface Provider {
+  id: string;
+  name: string;
+  base_url: string;
+  api_style: ApiStyle;
+  api_key_set: boolean;
+  api_key_hint: string;
+  models: string[];
+  default_model: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderInput {
+  name?: string;
+  base_url?: string;
+  api_key?: string;
+  models?: string[];
+  api_style?: ApiStyle;
+  default_model?: string;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  model: string;
+  latency_ms: number;
+  message: string;
+}
+
+export interface RoleAssignment {
+  provider_id: string | null;
+  model: string | null;
+}
+
+export interface RoleMap {
+  planner: RoleAssignment;
+  executor: RoleAssignment;
+  compressor: RoleAssignment;
+}
+
+export interface Budgets {
+  max_planner_rounds: number;
+  max_executor_steps: number;
+  max_total_steps: number;
+  max_run_tokens: number;
+  max_run_seconds: number;
+  compression_token_threshold?: number;
+  compression_interval_rounds?: number;
+}
+
+export interface Settings {
   default_mode: SessionMode;
   models: Record<string, string | null>;
   live_configured: boolean;
   api_key_configured: boolean;
   mock_available: boolean;
-  api_version: string;
-  budgets: {
-    max_planner_rounds: number;
-    max_executor_steps: number;
-    max_total_steps: number;
-    max_run_tokens: number;
-    max_run_seconds: number;
-    compression_token_threshold: number;
-    compression_interval_rounds: number;
-  };
+  budgets: Budgets;
   cache_enabled: boolean;
-  theme: "obsidian" | "amber" | "mint";
+  theme: ThemeName;
   settings_source?: string;
   config_source?: string;
+  api_version: string;
+  providers: Provider[];
+  roles: RoleMap;
+  font_scale: number;
+  approval_default: boolean;
 }
+
+export interface SettingsPatch {
+  cache_enabled?: boolean;
+  theme?: ThemeName;
+  default_mode?: SessionMode;
+  roles?: RoleMap;
+  budgets?: Budgets;
+  font_scale?: number;
+  approval_default?: boolean;
+}
+
+/* ------------------------------------------------------------------ */
+/* Legacy data surfaces                                                */
+/* ------------------------------------------------------------------ */
 
 export interface ToolInfo {
   name: string;
@@ -151,6 +407,8 @@ export interface AssetGraphNode {
   type: string;
   label: string;
   meta: unknown;
+  details?: string;
+  evidence_ids?: string[];
 }
 
 export interface AssetGraphEdge {
@@ -219,70 +477,210 @@ export interface KnowledgeResponse {
   query: string;
 }
 
-interface ApiErrorPayload {
-  detail?: string;
+/* ------------------------------------------------------------------ */
+/* Transport                                                           */
+/* ------------------------------------------------------------------ */
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+function extractDetail(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const detail = (payload as { detail?: unknown }).detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (item && typeof item === "object" && "msg" in item) {
+          const record = item as { msg?: unknown; loc?: unknown };
+          const loc = Array.isArray(record.loc) ? `${record.loc.join(".")}: ` : "";
+          return `${loc}${String(record.msg ?? "")}`;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return parts.length ? parts.join("；") : null;
+  }
+  if (detail !== undefined && detail !== null) return JSON.stringify(detail);
+  return null;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`;
-    try {
-      const payload = (await response.json()) as ApiErrorPayload;
-      if (payload.detail) detail = payload.detail;
-    } catch {
-      // Keep the HTTP status text when the body is not JSON.
-    }
-    throw new Error(detail);
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new ApiError("连接后端服务失败，请确认服务已启动", 0);
   }
-  return (await response.json()) as T;
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText || "请求失败"}`;
+    try {
+      const payload = (await response.json()) as unknown;
+      const extracted = extractDetail(payload);
+      if (extracted) detail = extracted;
+    } catch {
+      /* keep HTTP status text when the body is not JSON */
+    }
+    throw new ApiError(detail, response.status);
+  }
+  if (response.status === 204) return undefined as T;
+  const text = await response.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return text as unknown as T;
+  }
 }
 
+function enc(value: string): string {
+  return encodeURIComponent(value);
+}
+
+export type SseState = "connecting" | "live" | "reconnecting" | "ended" | "error";
+
 export const api = {
-  createSession: (
-    taskId: string,
-    mode: SessionMode,
-    custom?: {
-      target_url: string;
-      instructions?: string;
-      scope?: string[];
-      allowed_tools?: string[];
-      max_steps?: number;
-    },
-  ) =>
-    request<SessionRecord>("/api/sessions", {
+  /* ---------------- projects ---------------- */
+  listProjects: () => request<{ projects: Project[] }>("/api/projects"),
+  createProject: (input: ProjectCreateInput) =>
+    request<Project>("/api/projects", {
       method: "POST",
-      body: JSON.stringify({ task_id: taskId, mode, ...custom }),
+      body: JSON.stringify(input),
     }),
-  getSession: (sessionId: string) =>
-    request<SessionRecord>(`/api/sessions/${encodeURIComponent(sessionId)}`),
-  listSessions: () =>
-    request<{ sessions: SessionRecord[] }>("/api/sessions"),
-  stopSession: (sessionId: string) =>
-    request<SessionRecord>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/stop`,
-      { method: "POST" },
-    ),
-  retrySession: (sessionId: string) =>
-    request<SessionRecord>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/retry`,
-      { method: "POST" },
-    ),
-  getSettings: () => request<ApiSettings>("/api/settings"),
-  updateSettings: (patch: {
-    cache_enabled?: boolean;
-    theme?: ApiSettings["theme"];
-  }) =>
-    request<ApiSettings>("/api/settings", {
+  getProject: (projectId: string) =>
+    request<ProjectDetail>(`/api/projects/${enc(projectId)}`),
+  updateProject: (projectId: string, patch: ProjectUpdateInput) =>
+    request<Project>(`/api/projects/${enc(projectId)}`, {
       method: "PUT",
       body: JSON.stringify(patch),
     }),
+  deleteProject: (projectId: string) =>
+    request<{ deleted: boolean }>(`/api/projects/${enc(projectId)}`, {
+      method: "DELETE",
+    }),
+  listProjectSessions: (projectId: string) =>
+    request<{ sessions: SessionRecord[] }>(
+      `/api/projects/${enc(projectId)}/sessions`,
+    ),
+  getProjectMemory: (projectId: string) =>
+    request<{ memory: MemoryItem[] }>(`/api/projects/${enc(projectId)}/memory`),
+  addProjectMemory: (projectId: string, body: { text: string; tags?: string[] }) =>
+    request<MemoryItem>(`/api/projects/${enc(projectId)}/memory`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteProjectMemory: (projectId: string, memoryId: string) =>
+    request<{ deleted: boolean }>(
+      `/api/projects/${enc(projectId)}/memory/${enc(memoryId)}`,
+      { method: "DELETE" },
+    ),
+  getProjectGraph: (projectId: string) =>
+    request<Graph>(`/api/projects/${enc(projectId)}/graph`),
+  getProjectReport: (projectId: string) =>
+    request<Report>(`/api/projects/${enc(projectId)}/report`),
+
+  /* ---------------- sessions ---------------- */
+  createSession: (input: SessionCreateInput) =>
+    request<SessionRecord>("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getSession: (sessionId: string) =>
+    request<SessionRecord>(`/api/sessions/${enc(sessionId)}`),
+  listSessions: (projectId?: string) =>
+    request<{ sessions: SessionRecord[] }>(
+      `/api/sessions${
+        projectId ? `?project_id=${enc(projectId)}` : ""
+      }`,
+    ),
+  stopSession: (sessionId: string) =>
+    request<SessionRecord>(`/api/sessions/${enc(sessionId)}/stop`, {
+      method: "POST",
+    }),
+  retrySession: (sessionId: string) =>
+    request<SessionRecord>(`/api/sessions/${enc(sessionId)}/retry`, {
+      method: "POST",
+    }),
+  sendMessage: (sessionId: string, content: string) =>
+    request<MessageResponse>(`/api/sessions/${enc(sessionId)}/message`, {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    }),
+  getSessionGraph: (sessionId: string) =>
+    request<Graph>(`/api/sessions/${enc(sessionId)}/graph`),
+  getSessionReport: (sessionId: string) =>
+    request<Report>(`/api/sessions/${enc(sessionId)}/report`),
+  reportMdUrl: (sessionId: string) =>
+    `/api/sessions/${enc(sessionId)}/report.md`,
+  updateReview: (sessionId: string, patch: ReviewPatch) =>
+    request<{ review: ReviewState }>(`/api/sessions/${enc(sessionId)}/review`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  askReport: (sessionId: string, question: string) =>
+    request<AskResponse>(`/api/sessions/${enc(sessionId)}/ask`, {
+      method: "POST",
+      body: JSON.stringify({ question }),
+    }),
+  getApprovals: (sessionId: string) =>
+    request<{ approvals: ApprovalItem[] }>(
+      `/api/sessions/${enc(sessionId)}/approvals`,
+    ),
+  decideApproval: (
+    sessionId: string,
+    approvalId: string,
+    body: { decision: "allow" | "deny"; reason?: string },
+  ) =>
+    request<ApprovalItem>(
+      `/api/sessions/${enc(sessionId)}/approvals/${enc(approvalId)}`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  eventsUrl: (sessionId: string) =>
+    `/api/sessions/${enc(sessionId)}/events`,
+
+  /* ---------------- settings / providers ---------------- */
+  getSettings: () => request<Settings>("/api/settings"),
+  updateSettings: (patch: SettingsPatch) =>
+    request<Settings>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  listProviders: () => request<{ providers: Provider[] }>("/api/providers"),
+  createProvider: (input: ProviderInput) =>
+    request<Provider>("/api/providers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateProvider: (providerId: string, patch: ProviderInput) =>
+    request<Provider>(`/api/providers/${enc(providerId)}`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  deleteProvider: (providerId: string) =>
+    request<{ deleted: boolean }>(`/api/providers/${enc(providerId)}`, {
+      method: "DELETE",
+    }),
+  testProvider: (providerId: string, model?: string) =>
+    request<ProviderTestResult>(`/api/providers/${enc(providerId)}/test`, {
+      method: "POST",
+      body: JSON.stringify(model ? { model } : {}),
+    }),
+
+  /* ---------------- tools ---------------- */
   getTools: () => request<{ tools: ToolInfo[] }>("/api/tools"),
   getToolsWithExternal: () =>
     request<{
@@ -296,19 +694,21 @@ export const api = {
       body: JSON.stringify({ repo_url: repoUrl }),
     }),
   getOnboarding: (jobId: string) =>
-    request<OnboardingJob>(`/api/tools/onboarding/${encodeURIComponent(jobId)}`),
+    request<OnboardingJob>(`/api/tools/onboarding/${enc(jobId)}`),
   retryToolOnboarding: (jobId: string) =>
     request<{ job_id: string; status: string }>(
-      `/api/tools/onboarding/${encodeURIComponent(jobId)}/retry`,
+      `/api/tools/onboarding/${enc(jobId)}/retry`,
       { method: "POST" },
     ),
   enableTool: (toolId: string) =>
-    request<ExternalTool>(`/api/tools/${encodeURIComponent(toolId)}/enable`, {
+    request<ExternalTool>(`/api/tools/${enc(toolId)}/enable`, {
       method: "POST",
     }),
+
+  /* ---------------- legacy data ---------------- */
   getAssets: () => request<{ assets: AssetInfo[] }>("/api/assets"),
   getAssetGraph: (assetId: string) =>
-    request<AssetGraph>(`/api/assets/${encodeURIComponent(assetId)}/graph`),
+    request<AssetGraph>(`/api/assets/${enc(assetId)}/graph`),
   getArtifacts: () =>
     request<{ artifacts: Array<Record<string, unknown>> }>("/api/artifacts"),
   getRecords: () => request<RecordsResponse>("/api/records"),
@@ -316,8 +716,7 @@ export const api = {
   getFailures: () => request<{ failures: FailureInfo[] }>("/api/failures"),
   getKnowledge: (query = "") =>
     request<KnowledgeResponse>(
-      `/api/knowledge${query.trim() ? `?q=${encodeURIComponent(query.trim())}` : ""}`,
+      `/api/knowledge${query.trim() ? `?q=${enc(query.trim())}` : ""}`,
     ),
-  eventsUrl: (sessionId: string) =>
-    `/api/sessions/${encodeURIComponent(sessionId)}/events`,
+  replayUrl: (runId: string) => `/api/replay/${enc(runId)}`,
 };

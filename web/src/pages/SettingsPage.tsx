@@ -1,0 +1,1020 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  type Provider,
+  type RoleAssignment,
+  type RoleMap,
+  type Settings,
+  type SettingsPatch,
+  type ThemeName,
+} from "../api";
+import { applyAppearance, clampFontScale, useApp } from "../state";
+import { Modal } from "../components/Modal";
+import { ProviderFormModal } from "../components/ProviderFormModal";
+import {
+  EmptyBlock,
+  ErrorBlock,
+  Feedback,
+  Icon,
+  LoadingBlock,
+  errorMessage,
+  formatClock,
+  formatDateTime,
+} from "../components/ui";
+
+type RoleKey = "planner" | "executor" | "compressor";
+type BudgetKey =
+  | "max_planner_rounds"
+  | "max_executor_steps"
+  | "max_total_steps"
+  | "max_run_tokens"
+  | "max_run_seconds";
+
+const ROLES: Array<{ key: RoleKey; label: string; desc: string }> = [
+  {
+    key: "planner",
+    label: "Planner",
+    desc: "规划者：拆解目标，决定每一轮调用哪些工具。",
+  },
+  {
+    key: "executor",
+    label: "Executor",
+    desc: "执行者：根据规划调用工具并归纳返回结果。",
+  },
+  {
+    key: "compressor",
+    label: "Compressor",
+    desc: "压缩者：上下文过长时生成摘要，保留关键证据。",
+  },
+];
+
+const BUDGET_FIELDS: Array<{
+  key: BudgetKey;
+  label: string;
+  hint: string;
+  min: number;
+}> = [
+  {
+    key: "max_planner_rounds",
+    label: "Planner 最大轮数",
+    hint: "单次会话中 Planner 最多规划多少轮",
+    min: 1,
+  },
+  {
+    key: "max_executor_steps",
+    label: "Executor 最大步数",
+    hint: "单轮规划最多执行多少步工具调用",
+    min: 1,
+  },
+  {
+    key: "max_total_steps",
+    label: "会话总步数上限",
+    hint: "整个会话累计工具调用上限",
+    min: 1,
+  },
+  {
+    key: "max_run_tokens",
+    label: "单次运行 Token 上限",
+    hint: "Prompt 与 Completion Token 累计上限",
+    min: 1,
+  },
+  {
+    key: "max_run_seconds",
+    label: "单次运行时长上限（秒）",
+    hint: "超过后后端终止本次运行",
+    min: 1,
+  },
+];
+
+const THEMES: Array<{
+  id: ThemeName;
+  label: string;
+  desc: string;
+  colors: [string, string, string];
+}> = [
+  {
+    id: "obsidian",
+    label: "黑曜 Obsidian",
+    desc: "深蓝黑底 + 冰蓝强调色",
+    colors: ["#0b1220", "#101a2b", "#38bdf8"],
+  },
+  {
+    id: "amber",
+    label: "琥珀 Amber",
+    desc: "暖黑底 + 琥珀强调色",
+    colors: ["#120e08", "#1f1810", "#f59e0b"],
+  },
+  {
+    id: "mint",
+    label: "薄荷 Mint",
+    desc: "墨绿底 + 薄荷强调色",
+    colors: ["#06110f", "#0d1f1c", "#2dd4bf"],
+  },
+];
+
+interface SettingsForm {
+  theme: ThemeName;
+  default_mode: "mock" | "live";
+  font_scale: number;
+  cache_enabled: boolean;
+  approval_default: boolean;
+  roles: RoleMap;
+  budgets: Record<BudgetKey, string>;
+}
+
+function normalizeRoles(roles: Partial<RoleMap> | undefined): RoleMap {
+  return {
+    planner: {
+      provider_id: roles?.planner?.provider_id ?? null,
+      model: roles?.planner?.model ?? null,
+    },
+    executor: {
+      provider_id: roles?.executor?.provider_id ?? null,
+      model: roles?.executor?.model ?? null,
+    },
+    compressor: {
+      provider_id: roles?.compressor?.provider_id ?? null,
+      model: roles?.compressor?.model ?? null,
+    },
+  };
+}
+
+function formFromSettings(settings: Settings): SettingsForm {
+  const budgets = settings.budgets ?? ({} as Settings["budgets"]);
+  return {
+    theme:
+      settings.theme === "amber" || settings.theme === "mint"
+        ? settings.theme
+        : "obsidian",
+    default_mode: settings.default_mode === "live" ? "live" : "mock",
+    font_scale: clampFontScale(
+      typeof settings.font_scale === "number" ? settings.font_scale : 1,
+    ),
+    cache_enabled: Boolean(settings.cache_enabled),
+    approval_default: Boolean(settings.approval_default),
+    roles: normalizeRoles(settings.roles),
+    budgets: {
+      max_planner_rounds: String(budgets.max_planner_rounds ?? 6),
+      max_executor_steps: String(budgets.max_executor_steps ?? 8),
+      max_total_steps: String(budgets.max_total_steps ?? 30),
+      max_run_tokens: String(budgets.max_run_tokens ?? 120000),
+      max_run_seconds: String(budgets.max_run_seconds ?? 900),
+    },
+  };
+}
+
+interface TestState {
+  state: "testing" | "ok" | "fail";
+  message?: string;
+  latency?: number;
+  model?: string;
+}
+
+export function SettingsPage() {
+  const { applySettings } = useApp();
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [form, setForm] = useState<SettingsForm | null>(null);
+  const [baseline, setBaseline] = useState<SettingsForm | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [savedAt, setSavedAt] = useState("");
+  const [providerActionError, setProviderActionError] = useState("");
+  const [providerModal, setProviderModal] = useState<{
+    open: boolean;
+    editing: Provider | null;
+  }>({ open: false, editing: null });
+  const [deletingProvider, setDeletingProvider] = useState<Provider | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [tests, setTests] = useState<Record<string, TestState>>({});
+  const savedRef = useRef<Settings | null>(null);
+  savedRef.current = settings;
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError("");
+    try {
+      const next = await api.getSettings();
+      setSettings(next);
+      applySettings(next);
+      const nextProviders = await api
+        .listProviders()
+        .then((response) => response.providers ?? [])
+        .catch(() => next.providers ?? []);
+      setProviders(nextProviders);
+      const initialForm = formFromSettings(next);
+      setForm(initialForm);
+      setBaseline(initialForm);
+    } catch (reason) {
+      setLoadError(errorMessage(reason, "加载设置失败"));
+    } finally {
+      setLoading(false);
+    }
+  }, [applySettings]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  /* Live appearance preview while editing. */
+  useEffect(() => {
+    if (!form) return;
+    applyAppearance(form.theme, form.font_scale);
+  }, [form?.theme, form?.font_scale]);
+
+  /* Restore the saved appearance when leaving the page. */
+  useEffect(
+    () => () => {
+      const saved = savedRef.current;
+      if (saved) applyAppearance(saved.theme, saved.font_scale);
+    },
+    [],
+  );
+
+  const dirty = useMemo(
+    () =>
+      Boolean(
+        form && baseline && JSON.stringify(form) !== JSON.stringify(baseline),
+      ),
+    [form, baseline],
+  );
+
+  const patchForm = (patch: Partial<SettingsForm>) => {
+    setForm((previous) => (previous ? { ...previous, ...patch } : previous));
+    setSavedAt("");
+  };
+
+  const refreshProvidersAndRoles = useCallback(async () => {
+    try {
+      const listResponse = await api.listProviders();
+      setProviders(listResponse.providers ?? []);
+    } catch (reason) {
+      setProviderActionError(errorMessage(reason, "刷新供应商列表失败"));
+    }
+    try {
+      const fresh = await api.getSettings();
+      setSettings(fresh);
+      applySettings(fresh);
+      const freshRoles = normalizeRoles(fresh.roles);
+      setForm((previous) =>
+        previous ? { ...previous, roles: freshRoles } : previous,
+      );
+      setBaseline((previous) =>
+        previous ? { ...previous, roles: freshRoles } : previous,
+      );
+    } catch {
+      /* keep the current role form when refreshing settings fails */
+    }
+  }, [applySettings]);
+
+  const handleSave = async () => {
+    if (!form || saving) return;
+    const parsedBudgets = {} as Record<BudgetKey, number>;
+    for (const field of BUDGET_FIELDS) {
+      const raw = form.budgets[field.key].trim();
+      const value = Number(raw);
+      if (
+        !raw ||
+        !Number.isFinite(value) ||
+        !Number.isInteger(value) ||
+        value < field.min
+      ) {
+        setSaveError(`「${field.label}」需为不小于 ${field.min} 的整数`);
+        return;
+      }
+      parsedBudgets[field.key] = value;
+    }
+    const roles: RoleMap = {
+      planner: { ...form.roles.planner },
+      executor: { ...form.roles.executor },
+      compressor: { ...form.roles.compressor },
+    };
+    for (const role of ROLES) {
+      const assignment = roles[role.key];
+      if (assignment.provider_id && !assignment.model) {
+        setSaveError(`请为 ${role.label} 选择模型，或将其供应商设为未指定`);
+        return;
+      }
+      if (!assignment.provider_id) {
+        roles[role.key] = { provider_id: null, model: null };
+      }
+    }
+    setSaving(true);
+    setSaveError("");
+    setSavedAt("");
+    try {
+      const payload: SettingsPatch = {
+        cache_enabled: form.cache_enabled,
+        approval_default: form.approval_default,
+        theme: form.theme,
+        default_mode: form.default_mode,
+        font_scale: clampFontScale(form.font_scale),
+        roles,
+        budgets: {
+          ...(settings?.budgets ?? {
+            max_planner_rounds: 6,
+            max_executor_steps: 8,
+            max_total_steps: 30,
+            max_run_tokens: 120000,
+            max_run_seconds: 900,
+          }),
+          ...parsedBudgets,
+        },
+      };
+      const next = await api.updateSettings(payload);
+      setSettings(next);
+      applySettings(next);
+      const nextProviders = await api
+        .listProviders()
+        .then((response) => response.providers ?? [])
+        .catch(() => next.providers ?? providers);
+      setProviders(nextProviders);
+      const normalized = formFromSettings(next);
+      setForm(normalized);
+      setBaseline(normalized);
+      setSavedAt(formatClock(new Date()));
+    } catch (reason) {
+      setSaveError(errorMessage(reason, "保存设置失败"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReset = () => {
+    if (!baseline) return;
+    setForm(baseline);
+    setSaveError("");
+    setSavedAt("");
+  };
+
+  const setRoleProvider = (role: RoleKey, providerId: string) => {
+    const provider = providers.find((item) => item.id === providerId) ?? null;
+    const assignment: RoleAssignment = provider
+      ? {
+          provider_id: provider.id,
+          model:
+            provider.default_model || provider.models?.[0] || null,
+        }
+      : { provider_id: null, model: null };
+    setForm((previous) =>
+      previous
+        ? { ...previous, roles: { ...previous.roles, [role]: assignment } }
+        : previous,
+    );
+    setSavedAt("");
+  };
+
+  const setRoleModel = (role: RoleKey, model: string) => {
+    setForm((previous) =>
+      previous
+        ? {
+            ...previous,
+            roles: {
+              ...previous.roles,
+              [role]: { ...previous.roles[role], model: model || null },
+            },
+          }
+        : previous,
+    );
+    setSavedAt("");
+  };
+
+  const handleProviderSaved = async () => {
+    setProviderModal({ open: false, editing: null });
+    setProviderActionError("");
+    await refreshProvidersAndRoles();
+  };
+
+  const confirmDeleteProvider = async () => {
+    if (!deletingProvider || deleteBusy) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    try {
+      await api.deleteProvider(deletingProvider.id);
+      setDeletingProvider(null);
+      setTests((previous) => {
+        const next = { ...previous };
+        delete next[deletingProvider.id];
+        return next;
+      });
+      await refreshProvidersAndRoles();
+    } catch (reason) {
+      setDeleteError(errorMessage(reason, "删除供应商失败"));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const testProvider = async (provider: Provider) => {
+    setTests((previous) => ({
+      ...previous,
+      [provider.id]: { state: "testing" },
+    }));
+    try {
+      const result = await api.testProvider(
+        provider.id,
+        provider.default_model || provider.models?.[0] || undefined,
+      );
+      setTests((previous) => ({
+        ...previous,
+        [provider.id]: {
+          state: result.ok ? "ok" : "fail",
+          message: result.message,
+          latency: result.latency_ms,
+          model: result.model,
+        },
+      }));
+    } catch (reason) {
+      setTests((previous) => ({
+        ...previous,
+        [provider.id]: {
+          state: "fail",
+          message: errorMessage(reason, "测试连接请求失败"),
+        },
+      }));
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="page settings-page">
+        <LoadingBlock label="正在加载设置…" />
+      </div>
+    );
+  }
+  if (loadError) {
+    return (
+      <div className="page settings-page">
+        <ErrorBlock message={loadError} onRetry={() => void load()} />
+      </div>
+    );
+  }
+  if (!settings || !form) return null;
+
+  const rolesUsing = (providerId: string) =>
+    ROLES.filter((role) => form.roles[role.key].provider_id === providerId).map(
+      (role) => role.label,
+    );
+  const deletingUsedBy = deletingProvider
+    ? rolesUsing(deletingProvider.id)
+    : [];
+
+  return (
+    <div className="page settings-page">
+      <header className="page-head">
+        <div>
+          <p className="eyebrow">系统 · Settings</p>
+          <h1>设置</h1>
+          <p className="page-sub">
+            管理模型供应商、角色分配、预算上限、默认模式与外观。基础设置通过 PUT /api/settings
+            保存；供应商增删改与测试连接即时生效。
+          </p>
+        </div>
+      </header>
+
+      <section className="card settings-info" aria-label="当前配置状态">
+        <h2>当前配置状态</h2>
+        <div className="info-badges">
+          <span
+            className={`badge ${settings.live_configured ? "badge--ok" : "badge--warn"}`}
+          >
+            Live 实时配置：{settings.live_configured ? "已就绪" : "未就绪"}
+          </span>
+          <span
+            className={`badge ${
+              settings.api_key_configured ? "badge--ok" : "badge--warn"
+            }`}
+          >
+            环境 API Key：{settings.api_key_configured ? "已配置" : "未配置"}
+          </span>
+          <span
+            className={`badge ${settings.mock_available ? "badge--ok" : "badge--warn"}`}
+          >
+            模拟模式：{settings.mock_available ? "可用" : "不可用"}
+          </span>
+          <span className="badge">API 版本 {settings.api_version || "—"}</span>
+        </div>
+        <div className="info-grid info-grid--four">
+          <div>
+            <span>设置存储来源</span>
+            <code>{settings.settings_source || "—"}</code>
+          </div>
+          <div>
+            <span>回退配置来源</span>
+            <code>{settings.config_source || "—"}</code>
+          </div>
+          <div>
+            <span>默认会话模式</span>
+            <strong>{form.default_mode === "live" ? "实时 live" : "模拟 mock"}</strong>
+          </div>
+          <div>
+            <span>新项目默认审批</span>
+            <strong>{form.approval_default ? "需要审批" : "自动执行"}</strong>
+          </div>
+        </div>
+      </section>
+
+      {/* ------------------------- providers ------------------------- */}
+      <section className="card settings-section" aria-labelledby="providers-title">
+        <div className="section-head">
+          <div>
+            <h2 id="providers-title">模型供应商</h2>
+            <p className="card__sub">
+              可接入多个 OpenAI 兼容或 LiteLLM 厂商。密钥只显示“已配置 + 末 4 位”，编辑时留空表示保持原密钥不变。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={() => setProviderModal({ open: true, editing: null })}
+          >
+            <Icon name="plus" size={18} />
+            新增供应商
+          </button>
+        </div>
+        {providerActionError ? (
+          <Feedback kind="error">{providerActionError}</Feedback>
+        ) : null}
+        {providers.length === 0 ? (
+          <EmptyBlock
+            icon="plug"
+            title="还没有模型供应商"
+            detail="点击右上角「新增供应商」，填写名称、Base URL、API Key 与模型列表，即可为 Planner / Executor / Compressor 分别分配模型。"
+          >
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => setProviderModal({ open: true, editing: null })}
+            >
+              <Icon name="plus" size={18} />
+              新增供应商
+            </button>
+          </EmptyBlock>
+        ) : (
+          <ul className="provider-list">
+            {providers.map((provider) => {
+              const usedBy = rolesUsing(provider.id);
+              const test = tests[provider.id];
+              return (
+                <li key={provider.id} className="provider-card">
+                  <div className="provider-card__main">
+                    <div className="provider-card__title">
+                      <h3>{provider.name}</h3>
+                      <span className="pill">{provider.api_style}</span>
+                      {usedBy.length ? (
+                        <span className="pill pill--accent">
+                          用于 {usedBy.join(" / ")}
+                        </span>
+                      ) : null}
+                    </div>
+                    <code className="provider-card__url">{provider.base_url}</code>
+                    <div className="provider-card__meta">
+                      <span>
+                        <Icon name="key" size={16} />
+                        {provider.api_key_set
+                          ? `密钥已配置 ${provider.api_key_hint || "…"}`
+                          : "密钥未配置"}
+                      </span>
+                      <span>
+                        默认模型：<strong>{provider.default_model || "—"}</strong>
+                      </span>
+                      <span>更新于 {formatDateTime(provider.updated_at)}</span>
+                    </div>
+                    <div className="chips chips--tight">
+                      {(provider.models ?? []).length ? (
+                        provider.models.map((model) => (
+                          <span
+                            key={model}
+                            className={`chip${
+                              model === provider.default_model ? " chip--accent" : ""
+                            }`}
+                          >
+                            {model}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="muted">未登记模型</span>
+                      )}
+                    </div>
+                    {test ? (
+                      <p
+                        className={`test-result test-result--${test.state}`}
+                        role="status"
+                      >
+                        {test.state === "testing" ? (
+                          <>
+                            <span className="spinner spinner--xs" aria-hidden="true" />
+                            正在测试连接…
+                          </>
+                        ) : test.state === "ok" ? (
+                          <>
+                            <Icon name="check" size={16} />
+                            连接成功 · {test.model || provider.default_model} ·{" "}
+                            {test.latency ?? "—"} ms · {test.message}
+                          </>
+                        ) : (
+                          <>
+                            <Icon name="alert" size={16} />
+                            连接失败{test.model ? ` · ${test.model}` : ""}：
+                            {test.message}
+                          </>
+                        )}
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="provider-card__actions">
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => void testProvider(provider)}
+                      disabled={test?.state === "testing"}
+                      aria-busy={test?.state === "testing"}
+                    >
+                      <Icon name="plug" size={16} />
+                      {test?.state === "testing" ? "测试中…" : "测试连接"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() =>
+                        setProviderModal({ open: true, editing: provider })
+                      }
+                    >
+                      <Icon name="edit" size={16} />
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--ghost btn--danger"
+                      onClick={() => {
+                        setDeleteError("");
+                        setDeletingProvider(provider);
+                      }}
+                    >
+                      <Icon name="trash" size={16} />
+                      删除
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      {/* ------------------------- roles ------------------------- */}
+      <section className="card settings-section" aria-labelledby="roles-title">
+        <div className="section-head">
+          <div>
+            <h2 id="roles-title">角色分配</h2>
+            <p className="card__sub">
+              Planner、Executor、Compressor 各自选择供应商与模型，可来自不同厂商。修改后点击页面底部「保存设置」生效。
+            </p>
+          </div>
+        </div>
+        <div className="role-grid">
+          {ROLES.map((role) => {
+            const assignment = form.roles[role.key];
+            const provider =
+              providers.find((item) => item.id === assignment.provider_id) ?? null;
+            const models = provider ? [...(provider.models ?? [])] : [];
+            if (assignment.model && !models.includes(assignment.model)) {
+              models.push(assignment.model);
+            }
+            return (
+              <div className="role-card" key={role.key}>
+                <div className="role-card__head">
+                  <h3>{role.label}</h3>
+                  <p>{role.desc}</p>
+                </div>
+                <div className="role-card__fields">
+                  <div className="field field--compact">
+                    <label
+                      className="field__label"
+                      htmlFor={`role-provider-${role.key}`}
+                    >
+                      供应商
+                    </label>
+                    <select
+                      id={`role-provider-${role.key}`}
+                      value={assignment.provider_id ?? ""}
+                      onChange={(event) =>
+                        setRoleProvider(role.key, event.target.value)
+                      }
+                    >
+                      <option value="">未指定（回退 .env 配置）</option>
+                      {providers.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field field--compact">
+                    <label
+                      className="field__label"
+                      htmlFor={`role-model-${role.key}`}
+                    >
+                      模型
+                    </label>
+                    <select
+                      id={`role-model-${role.key}`}
+                      value={assignment.model ?? ""}
+                      onChange={(event) =>
+                        setRoleModel(role.key, event.target.value)
+                      }
+                      disabled={!provider}
+                    >
+                      {!provider ? <option value="">请先选择供应商</option> : null}
+                      {provider && !assignment.model ? (
+                        <option value="">请选择模型</option>
+                      ) : null}
+                      {models.map((model) => (
+                        <option key={model} value={model}>
+                          {model}
+                          {model === provider?.default_model ? "（默认）" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <p className="role-card__resolved">
+                  {provider ? (
+                    <>
+                      当前：<strong>{provider.name}</strong> /{" "}
+                      <code>{assignment.model || "未选择模型"}</code>
+                    </>
+                  ) : (
+                    "当前未指定供应商，使用 .env 回退配置。"
+                  )}
+                </p>
+                {assignment.provider_id && !provider ? (
+                  <p className="form-error">引用的供应商已不存在，请重新选择。</p>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* ------------------------- budgets ------------------------- */}
+      <section className="card settings-section" aria-labelledby="budgets-title">
+        <div className="section-head">
+          <div>
+            <h2 id="budgets-title">预算上限</h2>
+            <p className="card__sub">
+              限制单次会话的规划轮数、执行步数、Token 与时长，防止循环与成本失控。
+            </p>
+          </div>
+        </div>
+        <div className="budget-grid">
+          {BUDGET_FIELDS.map((field) => (
+            <div className="field" key={field.key}>
+              <label className="field__label" htmlFor={`budget-${field.key}`}>
+                {field.label}
+              </label>
+              <input
+                id={`budget-${field.key}`}
+                type="number"
+                min={field.min}
+                step={1}
+                inputMode="numeric"
+                value={form.budgets[field.key]}
+                onChange={(event) =>
+                  patchForm({
+                    budgets: {
+                      ...form.budgets,
+                      [field.key]: event.target.value,
+                    },
+                  })
+                }
+              />
+              <p className="field__hint">{field.hint}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* ------------------------- appearance ------------------------- */}
+      <section className="card settings-section" aria-labelledby="appearance-title">
+        <div className="section-head">
+          <div>
+            <h2 id="appearance-title">外观与默认模式</h2>
+            <p className="card__sub">
+              主题与字号缩放会立即预览；点击底部「保存设置」后写入后端，并在所有页面生效。
+            </p>
+          </div>
+        </div>
+
+        <div className="field">
+          <span className="field__label" id="theme-label">
+            主题
+          </span>
+          <div className="theme-options" role="radiogroup" aria-labelledby="theme-label">
+            {THEMES.map((theme) => (
+              <button
+                key={theme.id}
+                type="button"
+                role="radio"
+                aria-checked={form.theme === theme.id}
+                className={`theme-card${form.theme === theme.id ? " is-active" : ""}`}
+                onClick={() => patchForm({ theme: theme.id })}
+              >
+                <span className="theme-card__swatches" aria-hidden="true">
+                  {theme.colors.map((color, index) => (
+                    <i key={index} style={{ background: color }} />
+                  ))}
+                </span>
+                <strong>{theme.label}</strong>
+                <small>{theme.desc}</small>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="field">
+          <label className="field__label" htmlFor="font-scale">
+            字号缩放 <span className="field__value">{form.font_scale.toFixed(2)}×</span>
+          </label>
+          <input
+            id="font-scale"
+            type="range"
+            min={0.9}
+            max={1.25}
+            step={0.05}
+            value={form.font_scale}
+            onChange={(event) =>
+              patchForm({ font_scale: clampFontScale(Number(event.target.value)) })
+            }
+          />
+          <p className="field__hint">
+            范围 0.90–1.25。基准字号 17px，当前预览约为{" "}
+            {(17 * form.font_scale).toFixed(1)}px。
+          </p>
+        </div>
+
+        <fieldset className="field field--fieldset">
+          <legend className="field__label">默认会话模式</legend>
+          <div className="radio-row">
+            <label
+              className={`radio-card${form.default_mode === "mock" ? " is-active" : ""}`}
+            >
+              <input
+                type="radio"
+                name="default-mode"
+                value="mock"
+                checked={form.default_mode === "mock"}
+                onChange={() => patchForm({ default_mode: "mock" })}
+              />
+              <span>
+                <strong>模拟 mock</strong>
+                <small>使用内置演示任务，不访问真实目标。</small>
+              </span>
+            </label>
+            <label
+              className={`radio-card${form.default_mode === "live" ? " is-active" : ""}`}
+            >
+              <input
+                type="radio"
+                name="default-mode"
+                value="live"
+                checked={form.default_mode === "live"}
+                onChange={() => patchForm({ default_mode: "live" })}
+              />
+              <span>
+                <strong>实时 live</strong>
+                <small>使用已配置的供应商与模型真实执行；项目有目标时固定为实时。</small>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+
+        <label className="checkbox-field" htmlFor="cache-enabled">
+          <input
+            id="cache-enabled"
+            type="checkbox"
+            checked={form.cache_enabled}
+            onChange={(event) => patchForm({ cache_enabled: event.target.checked })}
+          />
+          <span>
+            <strong>启用 LLM 缓存</strong>
+            <small>相同提示词与模型参数命中缓存，减少重复调用开销。</small>
+          </span>
+        </label>
+
+        <label className="checkbox-field" htmlFor="approval-default">
+          <input
+            id="approval-default"
+            type="checkbox"
+            checked={form.approval_default}
+            onChange={(event) =>
+              patchForm({ approval_default: event.target.checked })
+            }
+          />
+          <span>
+            <strong>新项目默认开启工具审批</strong>
+            <small>
+              新建项目未单独设置 RoE 时，执行 run_shell 等确认工具前在对话里请求 Allow / Deny。
+            </small>
+          </span>
+        </label>
+      </section>
+
+      <div className="settings-savebar" role="region" aria-label="保存设置">
+        <div
+          className="settings-savebar__status"
+          role={saveError ? "alert" : "status"}
+          aria-live="polite"
+        >
+          {saveError ? (
+            <span className="text-bad">
+              <Icon name="alert" size={18} />
+              {saveError}
+            </span>
+          ) : savedAt ? (
+            <span className="text-ok">
+              <Icon name="check" size={18} />
+              设置已保存 · {savedAt}
+            </span>
+          ) : dirty ? (
+            <span className="text-warn">
+              <Icon name="info" size={18} />
+              有未保存的修改
+            </span>
+          ) : (
+            <span className="muted">当前显示已保存的设置</span>
+          )}
+        </div>
+        <div className="settings-savebar__actions">
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={handleReset}
+            disabled={!dirty || saving}
+          >
+            撤销更改
+          </button>
+          <button
+            type="button"
+            className="btn btn--primary btn--lg"
+            onClick={() => void handleSave()}
+            disabled={!dirty || saving}
+            aria-busy={saving}
+          >
+            <Icon name={saving ? "refresh" : "check"} size={20} />
+            {saving ? "正在保存…" : "保存设置"}
+          </button>
+        </div>
+      </div>
+
+      <ProviderFormModal
+        open={providerModal.open}
+        editing={providerModal.editing}
+        onClose={() => setProviderModal({ open: false, editing: null })}
+        onSaved={handleProviderSaved}
+      />
+
+      <Modal
+        open={Boolean(deletingProvider)}
+        title="删除供应商"
+        size="sm"
+        onClose={() => setDeletingProvider(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setDeletingProvider(null)}
+              disabled={deleteBusy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn--danger-solid"
+              onClick={() => void confirmDeleteProvider()}
+              disabled={deleteBusy}
+              aria-busy={deleteBusy}
+            >
+              {deleteBusy ? "正在删除…" : "确认删除"}
+            </button>
+          </>
+        }
+      >
+        <p>
+          确认删除供应商 <strong>「{deletingProvider?.name}」</strong> 吗？
+        </p>
+        <p className="muted">
+          密钥与模型列表会从后端移除。
+          {deletingUsedBy.length
+            ? `当前被 ${deletingUsedBy.join(" / ")} 引用，删除后对应角色分配会被清空，需要重新选择供应商。`
+            : "当前没有角色引用该供应商。"}
+        </p>
+        {deleteError ? <Feedback kind="error">{deleteError}</Feedback> : null}
+      </Modal>
+    </div>
+  );
+}

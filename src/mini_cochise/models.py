@@ -187,6 +187,12 @@ EventName = Literal[
     "context_compaction",
     "task_end",
     "run_end",
+    "approval_required",
+    "approval_decision",
+    "operator_message",
+    "assistant_message",
+    "recon_start",
+    "recon_result",
 ]
 
 

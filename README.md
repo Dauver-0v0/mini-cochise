@@ -1,6 +1,38 @@
-# Mini Cochise
+# Mini Cochise 0.5.0
 
-轻量、可观察的规划—执行 Agent 课程项目（方向 B）。
+可在本机真实执行的红队 Agent 工作台：项目/历史项目工作区、资产气泡图、
+聊天式 Agent 对话、多厂商模型设置、确定性 recon、工具审批/RoE、报告与人工复核、
+跨会话项目记忆。
+
+## 0.5.0 快速开始
+
+```powershell
+Set-Location "F:\homework\大语言模型\mini-cochise"
+uv sync
+cd web; npm ci; npm run build; cd ..
+powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
+```
+
+打开 `http://127.0.0.1:8000/`：
+
+1. 首次使用进入左下角 **设置 → 模型供应商**，添加 Base URL / API Key / 模型，
+   测试连接，并在 **角色分配** 指定 Planner / Executor / Compressor；无需预先改 `.env`。
+2. 回到主页，在右侧 **新建项目** 填写目标 URL、scope、检测指令与是否开启工具审批。
+3. 进入项目工作区后点击 **新建会话 / 开始第一次检测**。
+4. 中间气泡图查看资产并直接在气泡上下命令；右侧聊天窗口给 Agent 发指令、
+   审批工具调用；顶部 **报告** 查看/下载报告并做人工复核。
+
+调研与设计：[docs/research-0.5.0-benchmark.md](docs/research-0.5.0-benchmark.md)；
+前后端契约：[docs/0.5.0-api-contract.md](docs/0.5.0-api-contract.md)；
+发布说明：[docs/release/README.md](docs/release/README.md)。
+
+数据落在 `logs/workspace/` 与 `logs/sessions/`（不进入 Git 或发布包）。
+发布包不包含 VM 靶场；目标在页面中指定，只对授权目标使用。
+
+## 课程项目基线
+
+轻量、可观察的规划—执行 Agent 课程项目（方向 B）。以下 S13 说明保留为
+0.4 之前的正式 P01–P12 任务与 VM 靶场参考。
 
 ## 环境要求
 

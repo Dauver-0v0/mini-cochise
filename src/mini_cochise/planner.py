@@ -17,6 +17,8 @@ from .llm_client import (
 from .models import PlannerTaskSpec, StrictModel, TaskManifest
 
 DEFAULT_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "planner.md"
+CUSTOM_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "planner_custom.md"
+CUSTOM_TASK_CATEGORY = "custom-red-team"
 
 
 class PlannerError(RuntimeError):
@@ -61,16 +63,33 @@ class Planner:
         self,
         client: LLMClient,
         *,
-        prompt_path: Path | str = DEFAULT_PROMPT_PATH,
+        prompt_path: Path | str | None = None,
     ) -> None:
         self.client = client
-        self.prompt_path = Path(prompt_path)
+        self._explicit_prompt = prompt_path is not None
+        self.prompt_path = Path(prompt_path) if prompt_path is not None else DEFAULT_PROMPT_PATH
         try:
             self.system_prompt = self.prompt_path.read_text(encoding="utf-8")
         except OSError as exc:
             raise PlannerError(f"planner prompt is not readable: {self.prompt_path}") from exc
         if not self.system_prompt.strip():
             raise PlannerError(f"planner prompt is empty: {self.prompt_path}")
+        self._custom_prompt: str | None = None
+
+    def system_prompt_for(self, task: TaskManifest) -> str:
+        if self._explicit_prompt or task.category != CUSTOM_TASK_CATEGORY:
+            return self.system_prompt
+        if self._custom_prompt is None:
+            try:
+                text = CUSTOM_PROMPT_PATH.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise PlannerError(
+                    f"planner prompt is not readable: {CUSTOM_PROMPT_PATH}"
+                ) from exc
+            if not text.strip():
+                raise PlannerError(f"planner prompt is empty: {CUSTOM_PROMPT_PATH}")
+            self._custom_prompt = text
+        return self._custom_prompt
 
     def build_messages(
         self,
@@ -106,7 +125,7 @@ class Planner:
         if external_tools:
             context["external_tools"] = external_tools
         return [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": self.system_prompt_for(task)},
             {
                 "role": "user",
                 "content": (
@@ -142,13 +161,19 @@ class Planner:
         external_names: set[str] | None = None,
     ) -> None:
         allowed = set(task.allowed_tools) | set(external_names or set())
+        if task.category == CUSTOM_TASK_CATEGORY:
+            allowed.add("finish_task")
         unknown = [tool for tool in spec.allowed_tools if tool not in allowed]
         if unknown:
             raise ValueError(
                 "allowed_tools contains tools outside the task manifest: "
                 + ", ".join(unknown)
             )
-        if "submit_proof" in allowed and "submit_proof" not in spec.allowed_tools:
+        if (
+            task.category != CUSTOM_TASK_CATEGORY
+            and "submit_proof" in allowed
+            and "submit_proof" not in spec.allowed_tools
+        ):
             raise ValueError(
                 "allowed_tools must include submit_proof because the task can submit an access proof"
             )

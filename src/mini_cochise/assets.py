@@ -947,7 +947,7 @@ class AssetExtractor:
             except ManifestError:
                 task_asset_ids = {}
         observations: list[AssetObservation] = []
-        allowed_hosts = {host for host, _ in allowed_host_ports or set()}
+        allowed_hosts = {str(host).lower() for host, _ in allowed_host_ports or set()}
 
         def _allowed(url: str) -> bool:
             if allowed_host_ports is None:
@@ -957,7 +957,10 @@ class AssetExtractor:
                 port = parsed.port or (443 if parsed.scheme == "https" else 80)
             except ValueError:
                 return False
-            return bool(parsed.hostname) and (parsed.hostname, port) in allowed_host_ports
+            return (
+                bool(parsed.hostname)
+                and (parsed.hostname.lower(), port) in allowed_host_ports
+            )
 
         for path in files:
             source = _relative(path)
@@ -979,6 +982,36 @@ class AssetExtractor:
                     current_task_id = event_task_id
                 event_name = event.get("event")
                 evidence_id = f"{source}#{event.get('id', '')}"
+                if event_name == "recon_result":
+                    result_text = str(event.get("result_summary") or "")
+                    try:
+                        payload = json.loads(result_text)
+                    except json.JSONDecodeError:
+                        payload = {}
+                    if isinstance(payload, dict) and payload.get("ok", True) is not False:
+                        url = str(payload.get("url") or "").strip()
+                        if url and _allowed(url):
+                            headers = payload.get("headers")
+                            header_text = (
+                                json.dumps(headers, ensure_ascii=False)
+                                if isinstance(headers, dict)
+                                else ""
+                            )
+                            observation = self.parse_http(
+                                url=url,
+                                text=header_text
+                                + "\n"
+                                + str(payload.get("body_preview") or ""),
+                                evidence_id=evidence_id,
+                                source=source,
+                            )
+                            if observation:
+                                observation.tags = _unique(
+                                    [*observation.tags, "recon"]
+                                )
+                                observations.append(observation)
+                    last_call = None
+                    continue
                 if event_name == "verifier":
                     result_text = str(event.get("result_summary") or "").strip()
                     task_id = str(
@@ -1039,7 +1072,9 @@ class AssetExtractor:
                     )
                     host = host_match.group(0) if host_match else ""
                     if "nmap" in args_text.lower() or "open" in result_text.lower():
-                        if host and (allowed_host_ports is None or host in allowed_hosts):
+                        if host and (
+                            allowed_host_ports is None or host.lower() in allowed_hosts
+                        ):
                             observations.extend(
                                 self.parse_nmap(
                                     result_text,
@@ -1091,6 +1126,8 @@ class AssetExtractor:
         tasks: list[Any] | None = None,
         log_files: list[Path] | None = None,
         include_compose: bool = True,
+        extra_observations: list[AssetObservation] | None = None,
+        extra_scopes: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if tasks is None:
             try:
@@ -1100,12 +1137,29 @@ class AssetExtractor:
         observations = self.from_manifest(tasks)
         if include_compose:
             observations.extend(self.from_compose(tasks))
+        if extra_observations:
+            observations.extend(extra_observations)
         if log_files:
             task_asset_ids = _task_asset_map(tasks)
+            allowed_host_ports = self._scope_host_ports(tasks)
+            for entry in extra_scopes or []:
+                pair = self._scope_host_port(entry)
+                if pair is not None:
+                    allowed_host_ports.add(pair)
+            for observation in extra_observations or []:
+                host = observation.host or observation.ip
+                if not host:
+                    continue
+                if observation.ports:
+                    for port in observation.ports:
+                        allowed_host_ports.add((host.lower(), int(port)))
+                else:
+                    allowed_host_ports.add((host.lower(), 80))
+                    allowed_host_ports.add((host.lower(), 443))
             observations.extend(
                 self.from_log_files(
                     log_files,
-                    allowed_host_ports=self._scope_host_ports(tasks),
+                    allowed_host_ports=allowed_host_ports,
                     task_asset_ids=task_asset_ids,
                 )
             )
@@ -1120,6 +1174,28 @@ class AssetExtractor:
                 source=relation["source"],
             )
         return registry.list()
+
+    @staticmethod
+    def _scope_host_port(entry: str) -> tuple[str, int] | None:
+        if not isinstance(entry, str) or not entry.strip():
+            return None
+        value = entry.strip()
+        try:
+            if "://" in value:
+                parsed = urlsplit(value)
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                    return None
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                return (parsed.hostname.lower(), int(port))
+            if value.count(":") == 1:
+                host, port_text = value.rsplit(":", 1)
+                if host and port_text.isdigit():
+                    port = int(port_text)
+                    if 1 <= port <= 65535:
+                        return (host.lower(), port)
+        except ValueError:
+            return None
+        return None
 
 
 def _relative(path: Path) -> str:
