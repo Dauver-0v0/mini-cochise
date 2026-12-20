@@ -68,17 +68,24 @@ $venvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $venvPython)) {
     Write-Host "[INFO] Preparing Python environment with uv sync..." -ForegroundColor DarkGray
     Push-Location $projectRoot
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        & uv sync --offline 2>$null
-        if ($LASTEXITCODE -ne 0) {
+        $null = & uv sync --offline 2>&1
+        $syncExit = $LASTEXITCODE
+        if ($syncExit -ne 0) {
             & uv sync
+            $syncExit = $LASTEXITCODE
         }
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "[FAIL] uv sync failed." -ForegroundColor Red
-            exit 1
-        }
+    } catch {
+        $syncExit = 1
     } finally {
+        $ErrorActionPreference = $previousErrorAction
         Pop-Location
+    }
+    if ($syncExit -ne 0) {
+        Write-Host "[FAIL] uv sync failed." -ForegroundColor Red
+        exit 1
     }
 }
 
