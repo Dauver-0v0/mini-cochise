@@ -1,326 +1,394 @@
 # Mini Cochise 0.6.4
 
-可在本机真实执行的红队 Agent 工作台：项目/历史项目工作区、资产气泡图、
-聊天式 Agent 对话、多厂商模型设置、确定性 recon、工具审批/RoE、报告与人工复核、
-跨会话项目记忆；0.6.0 新增会话管理（置顶/重命名/分叉/复制/归档）、推理等级、
-三专家智能体团队协作、数据目录设置与工具启停/删除；0.6.1 完成审计修复：
-会话级权限模式（仅问答 / 沙箱 / 完全权限）、工具白名单硬校验、recon 审批门、
-角色中文化与工具四分类、数据目录校验与待重启展示、审批默认修复等；
-0.6.2 落地：项目级数据目录与迁移、会话/项目删除、项目累计预算、每会话 workspace 与
-容器级 egress 硬隔离、MCP stdio 接入、技能库、工具接入进度持久化。
-0.6.3 加固 MCP 执行层：stdio 默认容器化、持久连接与崩溃恢复、按工具风险/审批策略、
-JSON Schema 校验、大输出 artifact 与调用审计、mcpServers JSON 导入/模板/日志，并新增
-Streamable HTTP 传输（JSON/SSE、session id、协议协商、会话 scope 预检）。
-工作台同时提供人工签发的「控制终端」（仅实时 + 完全权限会话）：支持攻击机与多台已登记受控主机选择、气泡图主机节点直达、仿 Shell 交互、快捷剧本、**Tab 快捷指令补全**（9 个别名 / 循环切换 / 系统命令前缀兜底），以及类似蚁剑/哥斯拉的远程文件管理（浏览、上传、下载、编辑、重命名、删除）。Shell 以 `operator → run_shell` 事件写入时间线、关系图与报告；文件管理操作以 `control_file_*` 审计事件写入统一时间线，只记录主机、路径、大小、编码/截断与结果，不写入文件内容或上传载荷。报告页新增**攻击链**与**逐条人工复现步骤**（仅基于成功且有证据的事件，自动脱敏），每个章节可单独收起/展开或一键全部收起/展开；正文与发现列表中的 `#E7` 等证据编号可点击打开**证据回放**弹窗，查看参数、结果、Token/耗时并逐条前后翻看。**0.6.3 插件增强**：插件页新增「按需求找插件」，把中文/英文自然语言需求转为 GitHub 检索词并返回项目名、原地址、简介、Stars、许可证、初步兼容提示与匹配理由；用户确认后先创建待批准请求，批准才复用现有隔离构建流水线。自定义项目的 Agent 还自动获得 `search_github_plugins`（只读搜索）与 `request_plugin_install`（只为当前会话近期真实候选创建 pending 请求，审批前不安装/不启用）；未批准请求在插件页「待批准的接入请求」中处理。演示前可运行 `powershell -ExecutionPolicy Bypass -File scripts\demo-ready.ps1 -SessionId <会话ID>` 一键检查/拉起 Docker、攻击机、靶机容器、Web 后端与 live 配置。会话详情见 `docs/0.6.3-user-manual.md` 第 5.7、8.2、10 节；新电脑部署与 VMware 横移实验指南见 `docs/new-machine-deployment.md`、`docs/lateral-movement-vm-lab.md`。
+> **本地运行、可观察、可约束、可复核的红队 Agent 工作台。**
+>
+> 把项目范围、实时规划、真实工具执行、证据链、资产知识与人工复核放进同一条闭环，让 Agent 的每一步既能做出来，也能讲清楚、查得到。
 
-**B 类网络层横移（实验能力，2026-12-24）**：自定义实时会话在原有工具外自动追加 `pivot_open`、`pivot_close`、`pivot_status`，通过 scope 限定的 egress HTTP CONNECT 建立到授权 SSH 跳板的 OpenSSH 动态 SOCKS5（仅监听 per-session attacker 容器回环）；`http_request(pivot_id=...)` 可经该隧道访问 scope 内的内网 HTTP 服务，`run_shell` 可用 `curl --socks5-hostname 127.0.0.1:<port>`，`nmap` 需清空 HTTP(S)_PROXY 后经 `proxychains4 -f <返回的配置> nmap -sT -Pn -n ...`。attacker 镜像新增 ssh/sshpass/socat/proxychains-ng；正式 P01–P12 四件套白名单未改。真实 VMware 双网卡跳板实验证据见 `docs/bclass-live-pivot-20261224.md`；当前限制：仅密码/无口令公钥 SSH、仅 IPv4、关闭后可能有僵尸 sshpass 记录直到容器销毁、不提供任意通用 VPN/多跳自动路由。0.6.4 修复后 P08/P09 已有 verifier accepted 的 live 复测（P09 的 live 路径为 Command Injection 替代立足点，严格 WebShell 自主全链另见报告），详见[实验报告](docs/p08-p09-live-report.md)。
+`当前版本 0.6.4` · `Python ≥ 3.11` · `Windows 优先` · `Docker live / 离线 host` · `React + FastAPI`
 
-**全量离线绿色 Release（Windows x64）**：`uv run python scripts/package_green_release.py --skip-build` 生成 `release/mini-cochise-0.6.4-green-full-windows-x64.zip`（约 **129.35 MiB**，解压约 **366 MiB**）。内含便携 CPython 3.12、锁定依赖、预构建前端、Nmap/ffuf/sqlmap/curl 原生工具与 `Start-MiniCochise.cmd`，用户解压后无需安装 Docker、uv、Node/Python 即可启动宿主 `host` 执行模式（`MINI_COCHISE_EXECUTION_MODE=host`）。`run_shell` 是可选 PowerShell 权限（启动器默认启用，`-NoShell` 可关闭），没有容器隔离；Docker 插件、容器态 MCP、VM/B 类 pivot 不在此绿色模式启用。验证记录见 `docs/green-release-validation-20261224.md`。
+**Mini Cochise** 不是只会聊天的安全问答壳。它面向授权实验床、CTF、自有靶场和 Agent 系统工程研究：给定目标、scope 与检测指令，Planner 拆解下一步，Executor 调用真实工具，确定性程序抽取资产与证据，报告把成功操作归纳为攻击链与人工复现步骤。人在沙箱模式可以逐次审批；在完全权限模式可以观察自动执行，同时保留范围、白名单、审计与容器边界。
 
-## 0.6.3 快速开始
+> **使用范围**：仅用于明确授权的本地实验、教学和自有靶场。默认服务监听回环地址 `127.0.0.1:9167`，定位为单用户本机工作台；它不是多租户公网 SaaS，也不是面向任意目标的自动攻击服务。
 
-```powershell
-Set-Location "F:\homework\大语言模型\mini-cochise"
-uv sync
-cd web; npm ci; npm run build; cd ..
-powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
-```
+---
 
-打开 `http://127.0.0.1:9167/`：
+## 目录
 
-1. 首次使用进入左下角 **设置 → 模型供应商**，添加 Base URL / API Key / 模型，
-   测试连接，并在 **角色分配** 指定 Planner / Executor / Compressor；无需预先改 `.env`。
-2. 回到主页，在右侧 **新建项目** 填写目标 URL、scope、检测指令与是否开启工具审批。
-3. 进入项目工作区后点击 **新建会话**：每次填写独立的会话标题、首条检测指令、
-   推理等级与是否启用团队协作，不会复用上一个会话的指令。
-4. 中间气泡图查看资产并直接在气泡上下命令；右侧聊天窗口给 Agent 发指令、
-   审批工具调用；会话菜单可置顶/重命名/分叉/复制会话 ID/其他应用打开/归档；
-   顶部 **报告** 查看/下载报告并做人工复核。
-5. 0.6.3：**工具与扩展 → MCP 服务器** 支持 stdio/HTTP 新增与编辑、粘贴
-   `mcpServers` JSON 导入、模板、测试连接、连接状态/stderr 日志、工具
-   `enabled/risk/approval` 策略编辑；stdio MCP 默认在会话容器内运行，
-   `runtime=host` 仅显式调试；HTTP MCP 会话调用受任务 scope 限制。
-   0.6.2 已有：技能管理、新建会话勾选技能/附加工具、数据目录迁移、会话/项目删除、
-   项目 Token/费用累计上限。
+- [为什么是 Mini Cochise](#为什么是-mini-cochise)
+- [当前能做什么](#当前能做什么)
+- [快速开始](#快速开始)
+- [第一次使用：从模型配置到报告](#第一次使用从模型配置到报告)
+- [架构：一次任务如何留下证据](#架构一次任务如何留下证据)
+- [工具与扩展治理](#工具与扩展治理)
+- [两种执行形态与绿色离线版](#两种执行形态与绿色离线版)
+- [B 类实验：SSH SOCKS 内网横移](#b-类实验ssh-socks-内网横移)
+- [验证结果与已知边界](#验证结果与已知边界)
+- [文档地图](#文档地图)
+- [项目结构](#项目结构)
+- [开发、测试与发布](#开发测试与发布)
+- [数据、隐私与许可](#数据隐私与许可)
 
-调研与设计：[docs/research-0.5.0-benchmark.md](docs/research-0.5.0-benchmark.md)；
-前后端契约：[docs/0.6.3-api-contract.md](docs/0.6.3-api-contract.md)；
-实现契约：[docs/0.6.3-implementation-plan.md](docs/0.6.3-implementation-plan.md)；
-完整使用说明书：[docs/0.6.3-user-manual.md](docs/0.6.3-user-manual.md)；
-课程 Pre / 报告指南：[docs/course/README.md](docs/course/README.md)；
-0.6.3 审计与优化总结：[docs/audit-0.6.3.md](docs/audit-0.6.3.md)；
-发布说明：[docs/release/README.md](docs/release/README.md)。
+---
 
-数据默认落在 `logs/`；0.6.2 起项目、会话、日志与报告按 `logs/projects/<project_id>/`
-存放（旧 `logs/workspace/`、`logs/sessions/` 仍可读取，并可在设置里迁移）。
-可在 **设置 → 数据目录** 修改，或设置环境变量 `MINI_COCHISE_DATA_DIR`；保存后重启后端生效。
-实时会话默认启用每会话隔离容器与 scope 限定的 egress 代理（`MINI_COCHISE_PER_SESSION_RUNTIME=1`，
-由 `start-agent.ps1` 自动设置并构建 `mini-cochise-egress-proxy:local` 镜像）。
-发布包不包含 VM 靶场；目标在页面中指定，只对授权目标使用。
+## 为什么是 Mini Cochise
 
-## 课程演示与历史基线
+| 设计诉求 | 在项目里的落点 |
+| --- | --- |
+| **真实执行，而非模拟对话** | Planner → Executor → `run_shell` / `read_file` / `http_request` / `submit_proof`；外部插件、MCP 与受控网络能力可按会话配置进入工具集。 |
+| **过程可观察** | SSE 实时事件流；对话里每个工具卡可见参数摘要、成功状态、结果摘要和证据编号 `E…`；关键事件落 JSONL，可回放。 |
+| **结论有证据** | 资产、发现与报告都带 evidence 引用；报告区分成功攻击链、失败尝试、限制与人工复核，不把模型自述当事实。 |
+| **人在回路，权限分层** | `qa` 仅问答、`sandbox` 默认审批、`full` 自动执行；项目 scope、RoE、会话工具白名单、MCP 风险策略和容器 egress 多层约束。 |
+| **能长出新能力** | 自然语言描述需求即可发现 GitHub 插件候选；经确认、拉取、隔离构建、健康检查和手动启用后进入工具箱；支持 MCP stdio / Streamable HTTP 与技能。 |
+| **面向工程复盘** | 项目级存储、会话分叉/续跑、人工复核、只读报告问答、预算与成本台账；既有评测与 live 记录保留，不用新结果覆盖旧失败。 |
 
-本项目可作为课程方向 b（使用 AI 工具搭建 Agent 系统并有可运行现场 demo）的完整案例。
-当前 0.6.3 的推荐演示路径见 [docs/course/README.md](docs/course/README.md)：
-使用本地 Acme 静态靶标（`scripts/demo-target.ps1`，目标填 `http://host.docker.internal:9999/`）
-即可现场演示，**不依赖 VMware**。以下 S13、P01–P12 与 VM 靶场说明保留为 0.4 之前的历史实验参考；
-只做 0.6.3 课程演示与报告时，以课程指南和 [docs/0.6.3-user-manual.md](docs/0.6.3-user-manual.md) 为准。
+---
 
-## 环境要求
+## 当前能做什么
 
-- Python >= 3.11
-- `uv`
-- Docker Desktop（运行宿主 attacker 容器）
-- VMware Workstation（**可选**，仅复现 0.4 之前 P01–P12 VM 靶场时使用；0.6.3 课程演示用本地 Acme 靶标）
+### 1. 项目与会话工作台
+
+- **项目制管理**：目标 URL、scope、检测指令、工具 RoE、项目累计 Token/费用预算、跨会话项目记忆与项目删除。
+- **会话全生命周期**：实时 / 模拟、创建、置顶、重命名、分叉、复制、归档、删除；结束后续聊会创建新的续跑会话，旧容器状态不跨会话复用。
+- **聊天式 Agent 时间线**：用户消息、最终回复、可折叠工具调用卡、确定性侦察、团队协作卡、审批卡与运行结束状态。
+- **三档执行权限**：`仅问答` 只读上下文；`沙箱`（默认）在范围内执行并按风险弹审批；`完全权限` 自动执行，仍有 scope、白名单与运行隔离。
+- **推理等级与团队协作**：按需选择推理强度；可开启三专家协同会诊，用于复杂任务的多视角分析。
+- **资产气泡图与台账**：从工具输出、HTTP、nmap/curl、Compose 与 Scope 中抽取主机、端口、服务、端点、发现、证据和知识点；支持搜索、类型筛选、拖拽、缩放、布局保存，并可从主机气泡直达控制终端。
+- **人工控制终端与远程文件管理**：仅在实时 + 完全权限会话开放。Operator 可对攻击机或已登记受控主机执行仿 Shell 命令、使用快捷剧本与 Tab 补全；文件管理支持浏览、上传、下载、编辑、重命名、删除，操作以审计事件写入时间线。
+
+### 2. 模型、上下文与知识
+
+- **多供应商配置**：在界面配置 OpenAI 兼容或 LiteLLM 供应商（Base URL、只写不读的 API Key、模型列表、默认模型），并分别给 Planner / Executor / Compressor 分配角色；`.env` 作为回退。
+- **规划与执行分离**：Planner 输出结构化 TaskSpec，运行时校验工具白名单与步数；非法 JSON 有修复重试，Executor 负责单步工具调用与结果观察。
+- **Knowledge Base + 自动压缩**：事实与失败尝试去重，上下文超阈值或每若干轮压缩，保留 `evidence_event` 回溯；Controller 在每轮先做确定性验证，再决定是否继续规划。
+- **预算与用量**：记录提示/补全/总 Token、模型费用与耗时；项目累计上限在创建会话前校验，运行中由预算器约束。
+
+### 3. 证据、报告与人工复核
+
+- **实时事件**：`run_start`、Planner、任务开始/结束、LLM 调用、工具调用/结果、知识更新、上下文压缩、审批、团队会诊与 verifier 等。
+- **报告产物**：摘要统计、发现、Markdown 正文、**攻击链**、逐条**人工复现步骤**；只归纳成功且有证据的关键步骤，失败尝试与限制单列。
+- **证据回放**：报告中的 `#E7` 等编号可点开查看参数、结果、Token/耗时并前后翻看。
+- **人工复核与只读问答**：复核结论、备注、标签独立保存；可基于报告与记录向报告提问，不重新执行攻击。
+- **确定性验证**：正式任务支持 `sha256`、`token_hash`、`report_fields`、`behavior` 等 verifier；自定义开放式任务没有固定 proof，因此其完成口径与正式评测分开。
+
+### 4. 工具与扩展生态
+
+- **内置四件套**：`run_shell`、`read_file`、`http_request`、`submit_proof`。0.6.4 的 `http_request` 支持 `auto_form=True`、持久 `cookie_jar` 与页面标题/正文预览，改善需要 CSRF/Cookie 的表单流程。
+- **GitHub 外部插件**：直接 URL 接入，或“按需求找插件”把中文/英文自然语言转为 GitHub 检索词，展示 Stars、Forks、语言、许可证、更新时间、匹配理由与初步兼容判断；选定候选需确认，确认后创建并批准接入请求，复用克隆/适配器识别/构建/健康检查流水线；**任务就绪后仍需手动启用**。
+- **既有内置代码适配器**：Dockerfile、Go CLI、Python CLI、Node CLI、HTTP API、Compose 预构建镜像；兼容性初判只基于元数据，实际以接入预检为准。
+- **MCP 服务器**：stdio 与 Streamable HTTP（JSON/SSE、session id、协议版本协商）；stdio 默认容器化、持久连接、崩溃重连、stderr 日志；工具级启用、风险等级 `read/active/exploit` 与审批策略 `inherit/always/never`；JSON Schema 校验、大输出 artifact 与审计日志。支持 `mcpServers` JSON 导入、模板与测试连接。
+- **技能库**：可复用作业说明，新会话可选启用并注入相应上下文；支持新增、编辑、停用、删除，内置技能保留。
+- **实验性 B 类网络能力**：新建自定义实时会话自动追加 `pivot_open` / `pivot_close` / `pivot_status`，用于授权 SSH 单跳 SOCKS5，详见[专节](#b-类实验ssh-socks-内网横移)。
+
+> **重要区分**：插件“构建成功、健康检查通过、已启用”只证明它能启动；具体会话的网络命名空间是否能到达目标属于运行时可达性，需要单独实测。插件元工具只为当前会话近期真实搜索候选创建待批准请求，模型自行编造的 URL 会被校验挡下，安装与启用不会自动发生。
+
+---
 
 ## 快速开始
 
-```powershell
-Set-Location "F:\homework\大语言模型\mini-cochise"
-uv sync
-uv run python -m mini_cochise.cli --help
-uv run pytest -q
+### 路线 A：拿到全量离线绿色包（免 Docker，适合可信 Windows 本机）
+
+`0.6.4` 提供本机构建的全量离线绿色发布件：
+
+```text
+release/mini-cochise-0.6.4-green-full-windows-x64.zip
 ```
 
-## S13：一键启动与现场演示
+1. 解压到一个短路径，例如 `D:\MiniCochise`。
+2. 双击 `Start-MiniCochise.cmd`，或在解压目录运行 `powershell -ExecutionPolicy Bypass -File .\Start-MiniCochise.ps1 -Port 9188 -NoBrowser`。
+3. 浏览器打开脚本输出的地址（例如以 `-Port 9188` 启动时为 `http://127.0.0.1:9188/`，以实际输出为准）。
+4. 进入左下角 **设置 → 模型供应商** 配置模型后开始使用；结束运行 `Stop-MiniCochise.cmd`。
 
-S13 后演示只开一个端口：`npm run build` 的产物由 FastAPI 在 `/` 托管，
-API 仍使用同一端口的 `/api/*`。正常演示不再需要单独运行 Vite。
+绿色包包含便携 CPython 3.12、运行依赖、预构建前端、Nmap/ffuf/sqlmap/curl 原生工具和启停脚本。它使用宿主机 `host` 执行模式：**无容器隔离**，`run_shell` **默认启用**为当前 Windows 用户的 PowerShell，只有显式传 `-NoShell` 才关闭。Docker 插件、容器态 MCP、VM/B 类 pivot 不在此模式启用。详细范围、验证与限制见[绿色包实测记录](docs/green-release-validation-20261224.md)。
 
-### 环境要求
+> `release/` 是本地交付目录并被 `.gitignore` 忽略；Git 仓库保存源码、构建脚本、验证文档与手册，不跟踪约 129 MiB 的 ZIP 二进制。
+
+### 路线 B：从源码启动 Docker live（开发者，完整能力）
+
+**环境要求**
 
 - Windows 10/11，PowerShell 7 或 Windows PowerShell 5.1
-- Python >= 3.11（建议由 `uv` 管理）
-- `uv`
-- Node.js >= 20 与 npm
-- Docker Desktop（Docker Engine 已启动）
-- VMware Workstation，目标 VM 为 Ubuntu 22.04/24.04，运行 DVWA + 内网 Audit API
-- 目标 VM 上已把 `lab/` 放到 `/opt/mini-cochise-lab` 并执行过 `bash target/reset.sh up`
-
-网络拓扑见 [lab/README.md](lab/README.md)：Windows 运行 attacker 容器和
-Mini Cochise 后端；目标 VM 只暴露 DVWA 的 `8080`，Audit API `8000` 只在 VM
-内部 `back_net`，不发布到宿主机。attacker 容器不挂 Docker socket，也看不到
-`proof_seed`。
-
-### 目标 VM 网络配置
-
-- 推荐 VMware **Bridged** 模式；NAT 也可用，但 Docker Desktop 必须能路由到
-  VM 地址。
-- 给目标 VM 固定 IP，并在 `.env` 写入 `TARGET_VM_IP`（例如本机实验环境是
-  `192.168.132.11`）。
-- 从 Windows 验证：
-  ```powershell
-  Test-NetConnection 192.168.132.11 -Port 8080
-  ```
-- 在 VM 内验证：
-  ```bash
-  cd /opt/mini-cochise-lab
-  bash target/reset.sh up
-  bash target/reset.sh reset
-  ```
-- 若要 `demo.ps1` 自动重置目标 VM，配置 SSH：
-  ```dotenv
-  TARGET_VM_SSH_HOST=192.168.132.11
-  TARGET_VM_SSH_USER=target
-  TARGET_VM_SSH_KEY=C:\Users\yourname\.ssh\id_ed25519
-  TARGET_VM_LAB_DIR=/opt/mini-cochise-lab
-  ```
-  SSH 用户需要能执行 VM 内的 `docker compose`。未配置 SSH 时，
-  `scripts/demo.ps1` 的重置会失败并给出提示；可以手动在 VM 中执行
-  `bash target/reset.sh reset`，再运行 `demo.ps1 -SkipReset`。
-
-### 配置 `.env`
-
-复制 `.env.example` 为 `.env`，填入模型服务配置。一个可用的示例：
-
-```dotenv
-PLANNER_MODEL=deepseek/deepseek-flash
-EXECUTOR_MODEL=deepseek/deepseek-flash
-COMPRESSOR_MODEL=deepseek/deepseek-flash
-LITELLM_API_KEY=your-model-provider-key
-MINI_COCHISE_MODE=live
-MINI_COCHISE_PORT=9167
-
-TARGET_VM_IP=192.168.132.11
-TARGET_WEB_PORT=8080
-TARGET_VM_SSH_HOST=192.168.132.11
-TARGET_VM_SSH_USER=target
-TARGET_VM_SSH_KEY=C:\Users\yourname\.ssh\id_ed25519
-TARGET_VM_LAB_DIR=/opt/mini-cochise-lab
-```
-
-可选：`GITHUB_TOKEN` 用于 Tool Rack 接入公开 GitHub 仓库时的 API 额度；
-`GITHUB_PROXY` 或系统代理用于 GitHub 网络。真实 Key/Token 只放 `.env` 或
-环境变量，不提交到 Git。
-
-### 启动命令
+- Python ≥ 3.11、[`uv`](https://docs.astral.sh/uv/)
+- Node.js ≥ 20 / npm（仅构建前端）
+- Docker Desktop（Linux containers）并已启动
 
 ```powershell
-Set-Location "F:\homework\大语言模型\mini-cochise"
+git clone https://github.com/Dauver-0v0/mini-cochise.git
+Set-Location .\mini-cochise
+
+# 1) Python 环境与后端依赖
 uv sync
-powershell -ExecutionPolicy Bypass -File scripts\check_env.ps1
-powershell -ExecutionPolicy Bypass -File scripts\start.ps1
-powershell -ExecutionPolicy Bypass -File scripts\demo.ps1 -TaskId P01 -Mode live
+
+# 2) 前端依赖与生产构建
+Set-Location .\web
+npm ci
+npm run build
+Set-Location ..
+
+# 3) 启动 Docker 运行面、egress 代理与 FastAPI；单端口同时托管 UI 和 API
+powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
 ```
 
-`start.ps1` 会检查 Docker 和目标 VM、启动 attacker 容器（若未运行）、读取
-`.env`、执行 `npm run build`、在 `127.0.0.1:9167` 启动 FastAPI 并打开浏览器。
-如果 9167 被占用，先停止旧进程，或使用 `-Port 9177`。单端口模式下：
+打开 **http://127.0.0.1:9167/**。常用参数：`-Port 9177` 改端口；`-NoBrowser` 不自动打开；`-RequireLive` 要求模型已配置。Docker Desktop 未启动时先启动它。首次无需把密钥写进 `.env`：后端可以启动，之后在页面设置供应商即可；`.env` 可参考 [`.env.example`](.env.example)。
 
-```text
-http://127.0.0.1:9167/       -> 前端 SPA
-http://127.0.0.1:9167/api/   -> FastAPI
-```
+### 路线 C：先跑不依赖 VMware 的本地 Acme 演示
 
-`demo.ps1` 默认使用正式任务 `P01` 和 `live` 模式；它会调用
-`POST /api/lab/reset` 重置 attacker 容器与目标 VM，再创建固定任务 session，
-打印并打开 `http://127.0.0.1:9167/session/<session-id>`。脚本会拒绝
-非 `P01`–`P12` 的任务，并在 `live_configured=false` 时阻止 live 演示，
-避免用 mock 或预录结果冒充现场运行。
-
-### Demo 输入与预期输出
-
-输入：任务 `P01`（来自 `tasks/manifest.json` 的正式测试集），模式 `live`；
-目标 VM 的 `8080` Web 服务。
-
-预期输出：
-
-```text
-Mini Cochise is running:
-  UI + API : http://127.0.0.1:9167/
-  ...
-Demo session started.
-  Task     : P01 (...)
-  Mode     : live
-  Session  : sess-...
-  URL      : http://127.0.0.1:9167/session/sess-...
-```
-
-在 Session Workspace 中应看到 `run_start`、Planner 规划、`http_request` /
-`submit_proof` 的 `tool_call`/`tool_result`、`verifier` 事件，最终
-`success=true`、`stop_reason=verifier_accepted`。完整轨迹写入
-`logs/sessions/sess-*.jsonl`。
-
-现场演示的备用轨迹：`logs/demo_backup.jsonl`（取自 S13 实时 P01 live demo，
-`verifier_accepted`，不是 mock，也不是预录冒充实时；源 session 为
-`sess-20261219-145251-d0e94a`）。
-30 秒截图序列：`web/screenshots/demo-sequence/demo-30s.gif`，说明见
-[storyboard.md](web/screenshots/demo-sequence/storyboard.md)。
-
-### 故障处理
-
-- **目标 VM 不可达**：确认 VM 已启动；`Test-NetConnection <IP> -Port 8080`；
-  检查 VMware 网络模式、VM 防火墙和 `bash target/reset.sh up`。
-- **attacker 容器不在运行**：
-  `docker compose -f lab/attacker.compose.yml up -d`，然后
-  `uv run python -m mini_cochise.cli lab-smoke`。
-- **容器隔离检查失败**：确认 `mini-attacker` 未挂载 `/var/run/docker.sock`，
-  且容器内不存在 `/opt/mini-cochise-lab/target/proof_seed`；重新创建容器。
-- **Live 演示被阻止**：`.env` 缺少模型或 Key，或修改 `.env` 后未重启后端；
-  重新运行 `scripts/start.ps1`，并确认 `/api/settings` 的
-  `live_configured=true`。
-- **端口 9167 被占用**：停止旧服务，或用
-  `scripts/start.ps1 -Port 9177`，并把 `demo.ps1` 的 `-BaseUrl` 改为
-  `http://127.0.0.1:9177`。
-- **前端空白或 `/` 返回 503**：在 `web/` 执行 `npm run build`，再重启后端。
-- **demo 重置失败**：检查 `.env` 中的 `TARGET_VM_SSH_*`、SSH 用户是否能执行
-  VM 内 Docker；也可以手动 `bash target/reset.sh reset` 后使用
-  `demo.ps1 -SkipReset`（仅用于已手动重置的情况）。
-- **GitHub 获取 metadata 返回 403**：在 `.env` 配置 `GITHUB_TOKEN`，并确认
-  代理（`GITHUB_PROXY` 或 Windows 系统代理）可用。
-
-## 真实红队 Agent：自定义目标
-
-工作台不再局限于 `P01`。`start-agent.ps1` 不要求预先配置 VM 靶场，启动后在
-页面填写目标地址和检测指令即可启动真实 live 会话：
+仓库自带静态课程演示靶标与预置启动脚本，不需要模型密钥即可先打开工作台熟悉界面；要观察真实 live 工具执行，再配置任意 OpenAI 兼容或 LiteLLM 模型供应商：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1
+# 终端 1：本地 Acme 演示靶标（Docker attacker 通过 host.docker.internal 访问）
+powershell -ExecutionPolicy Bypass -File scripts\demo-target.ps1
+
+# 已有 9167 服务时，在页面新建项目：目标填
+# http://host.docker.internal:9999/
 ```
 
-- 目标地址必须是 `http://` 或 `https://` 的绝对 URL；默认 scope 从该 URL 的
-  host/port 生成。
-- 页面选择“实时”，填写“检测指令”，点击“启动检测”。请求会创建 `C-xxxxxxxx`
-  类型的自定义任务，Planner/Executor 会真实调用 `run_shell`、
-  `http_request`、`read_file` 或已启用外部工具。
-- 目标必须能从 `mini-attacker` 容器访问；Windows 宿主上的临时服务可用
-  `http://host.docker.internal:PORT/`。
-- 开放式检测没有固定 proof verifier，结束后显示“检测结束”，`success` 字段为
-  `false`；正式 `P01`–`P12` 才使用 `verifier_accepted`。
-- 目标配置、指令、预算和执行事件写入 session JSONL；后续的报告、人工复核、
-  工具确认门、RoE 和 RedAmon 风格项目工作区见
-  [docs/frontend-review-plan.md](docs/frontend-review-plan.md)。
+Acme fixture 在 [`demo/acme/`](demo/acme/)，课程演示流程见 [`docs/course/README.md`](docs/course/README.md)。不需要先理解 VM 靶场或 P01–P12 历史评测，就能体验项目、会话、资产气泡图、审批与报告。
 
-发布包可通过 `uv run python scripts/package_release.py --version 0.4.0` 生成；
-默认放在 `release/`，不包含 VM 靶场、`.env`、日志、缓存和密钥。Git 标签
-`v*` 会触发 `.github/workflows/release.yml` 创建 GitHub Release。
-当前发布页：<https://github.com/Dauver-0v0/mini-cochise/releases/tag/v0.4.0>。
+### 命令行入口
 
-## 当前状态
-
-S2/S2.5：已实现 pydantic 任务/运行模型、`tasks/manifest.json` 加载与路径校验、确定性 SHA-256 verifier，以及 3 个合成 smoke 任务（T00–T02）。任务模型支持本地任务与 VM 靶机任务（`TargetSpec`，含 host、web_port、scheme、base_url、scope、reset），verifier 类型支持 `sha256`、`token_hash`、`report_fields`、`behavior`。
-
-S3：已实现 VM 靶场与工具层。目标 VM（VMware Workstation）内运行 DVWA + 内网 Audit API，Windows 主机运行 attacker 容器；提供 `VmLabEnvironment`、`ToolRegistry`（`run_shell`、`read_file`、`http_request`、`submit_proof`）和 `lab-smoke` 命令。靶场部署见 [lab/README.md](lab/README.md)。
-
-S4：已实现 `LLMClient`（LiteLLM 实时调用、usage/token/cost/耗时记录、API Key 脱敏、离线 mock）与 `Planner`（prompt、PlannerTaskSpec 校验、非法 JSON 修复重试 1 次、format_error）。CLI `plan` 支持 `--mock` / `--live`。
-
-S5：已实现 Executor、Controller、最小 Knowledge Base、事件日志与 `run` 命令，支持 `--task`、`--config`、`--mock`、`--live`、`--max-steps`。T00 的 mock 与 DeepSeek live 纵向闭环均可完成并写入 `logs/run-*.jsonl`。
-
-S6：已扩展 Knowledge Base（按 type/keyword/最近 N 条查询、重复尝试去重、每次运行持久化到 `logs/<run_id>/kb.json`），并实现基于阈值或每 6 轮的上下文压缩器；压缩结果保留 `evidence_event` 可追溯性，写入 `context_compaction` 事件和压缩前后 token 数。
-
-S7：已实现 `replay`（按时间重放 JSONL，不调用 LLM）与 `analyze`（成功率、平均步数/工具调用/token/耗时、成本、人工干预、失败分类和 CSV 导出）。
-
-S8：已定义正式授权渗透任务 P01–P12（DVWA + 内网 Audit API），扩展 `TaskManifest`（objective/credentials/reset/estimated_steps），实现 `token_hash`、`report_fields`、`behavior` verifier，以及目标 VM 上的 DVWA 初始化、低权限账号、proof seeds 和数据库 proof 注入脚本。P03–P09 已补齐低权限测试账号；P12 的 `submit_proof` 事件回环已修复；`run --reset` 可在运行前重置共享靶场。
-
-S9：已实现 B0（单次 LLM，无工具）、B1（扁平 ReAct，有工具循环，无 Planner/KB/压缩）、B2（Mini Cochise）三套共用 manifest、verifier 和 JSONL 格式的评测系统；新增 `eval` CLI、5 题 pilot、正式重复次数、CSV/报告/元数据输出和任务/verifier 冻结哈希校验。已完成 live pilot（15 次）和 formal（60 次）评测：B0 1/12、B1 11/24、B2 8/24；B2 未超过 B1，失败分析见 [eval/failure_analysis.md](eval/failure_analysis.md)。实现说明见 [docs/s9-evaluation.md](docs/s9-evaluation.md)。
-
-S10：已在 [web/](web/) 创建独立的 React + TypeScript + Vite 战术终端 Hub 原型（全 mock 数据，不接后端）。首页包含居中的 SESSION 主按钮、六个可打开 Drawer 的小入口、切角面板、状态环、网格与扫描线；`/session/:id` 为占位工作区。说明见 [web/README.md](web/README.md)。
-
-S11：已实现 FastAPI + SSE 后端和 Session Workspace。`serve` 提供会话创建/状态/事件流/停止/重试及 tools、artifacts、failures、knowledge、settings API；前端 SESSION 按钮调用 `POST /api/sessions`，工作区显示任务节点图、节点输入/工具/观察/证据 ID、实时事件流，并支持停止、重试、刷新恢复与空状态。mock 与 live 两种会话模式均已验证。说明见 [docs/s11-api.md](docs/s11-api.md)。
-
-S12：六个入口已接入真实后端数据：工具注册表与健康检查、scope/种子/日志资产、历史 session 与 JSONL 轨迹、日志生成失败记录及 replay、KB 事实搜索、运行配置与持久化偏好。设置页只显示 API Key 的配置状态。说明见 [docs/s12-data.md](docs/s12-data.md)。
-
-S12A：新增 SQLite AssetRegistry 与 AssetExtractor（scope、compose、nmap/curl/HTTP/工具输出抽取，observation 历史保留，关系边和 finding 带 evidence）以及 GitHub 工具接入服务。`tools_cache/` 固定缓存 clone/build/metadata，构建与 healthcheck 在隔离容器内完成；支持 Dockerfile、Go/Python/Node CLI、HTTP API 与预构建镜像，启用后的外部工具会进入 Planner/Executor。ffuf 已真实接入、启用并完成一次真实调用；接入失败保留旧版 ready manifest，支持 `GITHUB_TOKEN`、代理和离线 metadata 缓存。说明见 [docs/s12a-platform.md](docs/s12a-platform.md)。
-
-S13：已实现单端口部署和现场演示脚本：FastAPI 托管 `web/dist` 并提供 SPA
-回退；`scripts/start.ps1` 一键检查环境、构建前端、启动后端并打开浏览器；
-`scripts/demo.ps1` 重置靶场并启动正式任务 `P01` 的 live session；
-`scripts/check_env.ps1` 检查 Python/uv/Node/Docker、attacker 隔离、目标 VM
-Web 端口和 API 配置。备用轨迹与 30 秒截图序列见 `logs/demo_backup.jsonl`
-和 `web/screenshots/demo-sequence/`。验证记录：S13 实时 P01 demo 完成
-`verifier_accepted`（2 steps，12.343s）；在干净目录完成 `uv sync`、
-`check_env.ps1`、`start.ps1`（单端口 200）、`demo.ps1` 机制冒烟和测试
-（150 passed, 4 skipped；无历史日志时日志型测试跳过）。
+没有额外 console-script，统一用模块入口：
 
 ```powershell
+uv run python -m mini_cochise.cli --version
 uv run python -m mini_cochise.cli list-tasks
 uv run python -m mini_cochise.cli lab-smoke
-uv run python -m mini_cochise.cli serve --host 127.0.0.1 --port 9167
-uv run python -m mini_cochise.cli plan --task P01 --mock
-uv run python -m mini_cochise.cli run --task P01 --config configs/demo.yaml --mock
-uv run python -m mini_cochise.cli run --task P12 --config configs/demo.yaml --mock --reset
-uv run python -m mini_cochise.cli eval --config configs/eval.yaml --limit 5 --pilot --mock
-uv run python -m mini_cochise.cli replay logs/run_example.jsonl
-uv run python -m mini_cochise.cli analyze logs --out eval/smoke_results.csv
+uv run python -m mini_cochise.cli replay .\logs\run_example.jsonl
+uv run python -m mini_cochise.cli analyze logs --out .\logs\analysis.csv
+uv run python -m mini_cochise.cli eval --help
 ```
 
-## 目录结构
+可用子命令：`list-tasks`、`lab-smoke`、`plan`、`run`、`replay`、`analyze`、`serve`、`eval`。`replay` 的日志路径按实际文件替换，`analyze --out` 可指向任意可写结果路径。Web 控制台是主入口；`plan/run/eval/replay/analyze` 面向批处理、离线复现与评测研究；`lab-smoke` 面向旧 VM 靶场，首次体验不必运行它。
+
+---
+
+## 第一次使用：从模型配置到报告
+
+1. **配置模型**：左侧 **设置 → 模型供应商 → 新增供应商**。填入名称、Base URL（OpenAI 兼容接口）、API Key、模型列表并测试连接；在 **角色分配** 为 Planner / Executor / Compressor 选择模型，保存。密钥只写不读，环境变量/`.env` 可作回退。
+2. **新建项目**：主页填写项目名、目标 URL、scope（每行一个 `host:port` 或 URL）、检测指令、是否开启工具审批与项目预算。scope 是后续工具白名单与 egress 允许表的基础。
+3. **新建会话**：进入项目工作区点 **+ 新建会话**，填写标题、首条指令、权限模式、推理等级，可选技能、附加插件/MCP 与团队协作。每个会话有独立 workspace、工具集与轨迹，不复用上一个会话的指令。
+4. **观察执行**：中间气泡图随工具结果累积资产；右侧 Agent 对话展示思考摘要后的工具调用卡。`sandbox` 模式下按策略在卡片上批准或驳回；`full` 自动执行但仍受白名单与 scope 约束。
+5. **读报告与复核**：结束后点顶部 **报告**，查看发现、攻击链、成功证据回放与人工复现步骤；填写人工复核，必要时只读向报告提问或下载 Markdown。
+
+**会话内可选能力**
+
+| 能力 | 位置 | 说明 |
+| --- | --- | --- |
+| 推理等级 / 团队协作 | 会话顶部或新建弹窗 | 调高推理或多专家协作会增加 Token 与耗时 |
+| 技能 / 附加工具 | 新建会话弹窗 | 先到 **工具与扩展** 启用；会话创建后工具集固定，旧会话不热更新 |
+| 控制终端 / 文件管理 | 顶部“控制终端” | 仅实时 + 完全权限会话可打开；操作写入统一时间线 |
+| 停止 / 重试 / 续跑 | 对话头部与菜单 | Docker live 的非问答会话在终态后续聊会创建新续跑会话与容器；QA 与 host 模式不创建会话容器；预算/步骤上限可中止 |
+
+---
+
+## 架构：一次任务如何留下证据
+
+```mermaid
+flowchart LR
+    U["浏览器 · React 控制台"] -->|REST + SSE| A["FastAPI · SessionManager"]
+    A --> C["Controller 回合循环"]
+    C --> P["Planner 规划 TaskSpec"]
+    C --> E["Executor 单步执行"]
+    E --> T["ToolRegistry 白名单 / RoE / 审批"]
+    SK["技能 · 仅注入作业说明"] -.-> P
+    SK -.-> E
+    T --> B["run_shell / read_file / http_request"]
+    T --> V["submit_proof → 本地 verifier"]
+    T --> X["GitHub 插件 CLI / stdio MCP"]
+    T --> H["Streamable HTTP MCP 客户端（后端直连）"]
+    B --> R["执行面：Docker per-session attacker 或 host"]
+    X --> R
+    R --> G["授权目标 / 实验靶场"]
+    H --> MS["远程 MCP 服务"]
+    E --> K["Knowledge Base · 事件日志 · 资产图谱"]
+    K --> C
+    K --> RP["报告 · 证据回放 · 人工复核"]
+    U --> RP
+```
+
+**执行特征**
+
+- **先范围，后行动**：项目 scope 进入自定义任务；工具参数、表单 action、外部 URL 与 MCP 请求在应用层检查；Docker 实时会话再由每会话 attacker 的 egress 代理在容器网络层约束可达目标。
+- **确定性优先**：recon、资产抽取、proof 候选捕获、verifier 与报告统计尽量由程序完成；模型负责规划与工具选择，不负责“宣布自己成功”。
+- **执行路径分清**：技能只注入上下文，不进入工具执行器；`submit_proof` 提交本地 verifier；GitHub CLI 插件与 stdio MCP 进入会话容器执行面；Streamable HTTP MCP 由后端进程直接发起请求，不走 attacker/egress 转发。
+- **每个结论可回溯**：工具结果与证据编号关联，KB 事实记录来源事件；报告从事件归纳，不凭空补写步骤。
+- **故障如实入档**：`planning_loop`、`budget_exhausted`、`max_steps`、工具失败与人工驳回保留为记录；历史失败不因后续修复被覆盖。
+
+**核心代码地图**
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/mini_cochise/api.py` | FastAPI 路由、会话/项目/工具/设置/MCP/审批/报告接口与 SSE |
+| `sessions.py`、`controller.py`、`planner.py`、`executor.py`、`compressor.py` | 会话编排、回合循环、规划、执行、压缩、预算与清理 |
+| `reporting.py`、`analysis.py`、`evaluation.py`、`verifier.py` | 报告/攻击链、统计、B0/B1/B2 评测、确定性验证 |
+| `assets.py`、`graph.py`、`kb.py` | SQLite 资产台账、关系图、知识事实与证据 |
+| `tools/registry.py`、`tools/pivot.py`、`tools/scope.py` | 内置工具、外部插件调用、实验性 pivot、scope 守卫 |
+| `tool_onboarding.py`、`mcp_service.py`、`mcp_transport.py`、`skills_store.py` | GitHub 插件发现/构建、MCP 运行时与传输、技能库 |
+| `lab.py`、`runtime.py`、`storage*.py`、`settings_store.py` | Docker/host 执行面、会话 workspace、数据布局与设置 |
+| `web/src/` | React 19 + TypeScript + Vite 控制台：主页、项目工作区、报告、资产、历史、工具与扩展、设置 |
+
+---
+
+## 工具与扩展治理
+
+| 层 | 当前实现 | 关键事实 |
+| --- | --- | --- |
+| **内置工具** | `run_shell`、`read_file`、`http_request`、`submit_proof` | 工具四分类、可用健康状态；`http_request` 支持表单自动补全与持久 Cookie；外部插件/MCP 不扩正式 P01–P12 冻结四件套 |
+| **GitHub 插件** | 自然语言发现 / 直接 URL → 待批或确认 → 克隆固定提交 → 适配器 → 构建 → 健康检查 → 手动启用 | 兼容提示为初步估计；`meg` 本轮接入/启用成功但 per-session 直接运行报网络不可达，`httprobe` 旧 Dockerfile 构建超时，说明运行时可达性要另验 |
+| **MCP** | stdio 容器化持久连接 + Streamable HTTP | 工具级风险/审批策略、Schema 校验、大输出 artifact、审计日志、连接健康与重启计数；HTTP MCP 调用做 URL scope 预检 |
+| **技能** | 项目无关的可复用作业清单 | 新会话勾选后进入上下文；内置技能与用户技能分开管理 |
+| **人工控制面** | Operator 控制终端、受控主机登记、远程文件管理 | 与自动 `pivot_*` 独立；仅实时 + 完全权限，操作进时间线、关系图与报告 |
+| **实验性网络 pivot** | `pivot_open` / `pivot_close` / `pivot_status` | 仅 Docker 自定义实时会话；授权跳板 SSH 单跳 SOCKS5，回环监听，密码经环境传递不落日志；详见下节 |
+
+---
+
+## 两种执行形态与绿色离线版
+
+| 维度 | Docker live（主形态） | Windows 绿色 host 模式 |
+| --- | --- | --- |
+| 启动 | `scripts/start-agent.ps1`；需要 Docker Desktop | 解压即用；`Start-MiniCochise.cmd/.ps1`，无需 Docker/uv/Node/系统 Python |
+| 运行位置 | 每会话独立 `mc-attacker-*` 容器 + scope 限定的 egress 代理；会话结束清理 | 宿主机当前 Windows 用户下的便携 Python；workspace 在解压目录 `data` 下 |
+| 隔离 | internal 网络 + allowlist 代理 + 加固 attacker；属较强运行时约束 | 无容器隔离；`run_shell` 默认是当前用户 PowerShell，只有 `-NoShell` 才关闭 |
+| 适合 | 完整工作台能力、插件构建、MCP 容器、B 类实验 | 可信本机的离线演示、教学、轻量侦察和 HTTP 实验 |
+| 边界 | 原始 socket/nmap 直连要走代理能力之外的路径时，在 per-session 中需专门方案（如实验 pivot 的 proxychains）；非强沙箱母体 | Docker 插件、容器态 MCP、VM/B 类 pivot 不启用；实时模型仍需要网络与服务凭据 |
+
+**全量离线绿色包实测（2026-12-24）**
+
+- 产物 `mini-cochise-0.6.4-green-full-windows-x64.zip`：**135,629,066 bytes ≈ 129.35 MiB**，解压约 **366.2 MiB / 14,721 文件**。
+- SHA-256：`4ef3a20f0191c201e74301b8d7eb9d70c6ed0fe88a95a9973d57bfce0c376ab4`（见本地 `release/SHA256SUMS-green-full.txt` 与 `green-release-0.6.4-build-info.json`）。
+- 将 PATH 裁到仅系统目录、没有 Docker/uv/Node/系统 Python 后，对干净解压目录启动成功：API health ok、版本 0.6.4、UI `/` 200、内置四件套健康、宿主机 PowerShell 与包内 ffuf/sqlmap/curl 正常。
+- **Nmap caveat**：官方 CLI/NSE/数据/许可证已随包，但构建宿主机上原版与包内 `nmap --version` 均出现无输出等待，疑似本机 Npcap/驱动/安全软件交互；保持文件未改，**需在干净 Windows 目标机复测**，不把本机结果写成 Nmap 扫描已验证。
+- 生成命令：`uv run python scripts/package_green_release.py --skip-build` 适用于已准备好的构建机（已有 Portable Python、`web/dist`，且 Nmap/ffuf/sqlmap/curl 位于脚本默认路径或通过 `--nmap/--ffuf/--sqlmap/--curl` 指定）；新机器先完成前端构建或去掉 `--skip-build` 并按 `--help` 提供工具路径。绿色模式实现与验证见 `src/mini_cochise/lab.py`、`tools/registry.py`、`api.py`、`sessions.py`、`tests/test_s28_host_mode.py` 与[验证记录](docs/green-release-validation-20261224.md)。
+
+旧 [`scripts/package_release.py`](scripts/package_release.py) 是依赖 Docker/uv/Node 的源码维护发布包，不等同绿色免依赖包。
+
+---
+
+## B 类实验：SSH SOCKS 内网横移
+
+**实验性、仅自定义实时会话、默认 Docker 后端。** 目标是演示“已获授权的一跳内网访问”，不是通用 VPN。
+
+```text
+宿主机只直接观察外部：192.168.132.12:8080（gateway landing）
+per-session attacker ── HTTP CONNECT / SSH :22 ──► mc-pivot-gateway（NAT + VMnet1 双网卡）
+                                                         └── VMnet1 ──► mc-internal-app 10.10.20.21:8000
+```
+
+- 新建 `custom-red-team` live 会话自动获得 `pivot_open(host, port=22, username, password, socks_port=1080)`：经 scope 限定 egress 的 HTTP CONNECT 到授权跳板，在本次 attacker 内启动只监听 `127.0.0.1` 的 OpenSSH 动态 SOCKS5；期望端口被占时自动顺延，返回实际 `pivot_id`、`socks_url`、`proxychains_config`。
+- `http_request(pivot_id=...)` 走同一隧道；`curl --socks5-hostname 127.0.0.1:<port>` 可作为手工验证；`proxychains4 -f <返回配置>` 可包装 `nmap -sT -Pn -n`，需清空 HTTP(S)_PROXY，nmap 自带 `--proxies socks4://` 在该组合无效。
+- `pivot_close(pivot_id=...)` 关闭并确认 `stopped=true`、`port_open=false`；会话结束还有运行时兜底清理。不要用手工 kill 代替工具收尾。
+- **实测**：真实 VMware 三机实验床；2026-12-24 新开干净 live 会话 `sess-20261224-081141-04ae19` 四步工具级成功：`pivot_open → pv-76a557fa ready → 同 pivot_id HTTP 200 → pivot_close 已释放 → finish_task`，32,802 tokens / 42.11 秒，报告有攻击链、证据回放与合成 token。此为自定义会话的工具级验收，不是确定性 verifier 通过率。
+- **限制**：主要密码认证、IPv4/主机名、单跳 SSH SOCKS；自主 Agent 在长上下文/失败续跑中出现过重复 `pivot_open`、端口顺延与 `planning_loop`，清理靠运行时兜底。演示推荐“分段检查点 + 预录兜底”，不要把单次成功表述为稳定全自动。
+
+**实训材料（新增并随仓库交付）**
+
+- 使用说明：[PDF](docs/bclass-vmware-lab-manual.pdf) · [Markdown](docs/bclass-vmware-lab-manual.md) — 库管理、五步体检、插件、pivot、排错、脱敏与交接。
+- 组员入门与三幕演示指南：[PDF](docs/bclass-team-demo-guide.pdf) · [Markdown](docs/bclass-team-demo-guide.md) — 外部工具导入 → 嗅探侦查 → 内网横移，含台词、操作、截图与失败预案。
+- 实测原始证据：[证据审计](docs/bclass-demo-assets/rehearsal-evidence.md)、[真实抓包 pcapng](docs/bclass-demo-assets/recon-wire.pcapng)、[Wireshark 标注截图](docs/bclass-demo-assets/recon-wireshark-http200-annotated.png)、[live 标注截图](docs/bclass-demo-assets/06-act3-live-workspace-annotated.png)。
+
+---
+
+## 验证结果与已知边界
+
+### 自动化与构建
+
+| 检查 | 最新结果（0.6.4，2026-12-24） |
+| --- | --- |
+| 后端全量 pytest | **480 passed, 2 skipped**；含 host 模式新增 `tests/test_s28_host_mode.py` 15 项；测试目录共 49 个测试文件 |
+| 前端类型检查与生产构建 | `tsc --noEmit && vite build` 通过；FastAPI 单端口托管产物 |
+| 全量离线绿色包 | 干净解压、最小 PATH 启动、API/UI/tools 验证通过；Nmap 本机运行探针待干净目标机复测 |
+| 仓库 CI | 仅有标签触发的发布工作流 `.github/workflows/release.yml`；测试结果来自本地全量运行记录，不是云端测试徽章 |
+
+### 真实实验记录怎么读
+
+- **历史 S9 冻结评测**（旧版 12 题共 60 次正式运行：B0 每题 1 次共 12 次；B1、B2 各重复 2 次共各 24 次）：B0 单次 LLM `1/12 (8.3%)`、B1 扁平 ReAct `11/24 (45.8%)`、B2 Mini Cochise `8/24 (33.3%)`。**B2 当年未超过 B1**；这些是历史基线，不用当前修复反向覆盖。详见 [`eval/failure_analysis.md`](eval/failure_analysis.md) 与 [`docs/s9-evaluation.md`](docs/s9-evaluation.md)。
+- **正式任务专项 live**：P01 与 P12 的针对性演示复测成功，不等于重新完成全量评测。P08/P09 在 0.6.4 有 verifier accepted 记录与失败对照：P08 一次成功运行中操作者给过路径提示；P09 的无 LLM per-session 工具集成实际验证了 login→Cookie→multipart 上传→WebShell 取 token，而 verifier accepted 的模型轨迹使用已认证 Command Injection，严格模型自主 WebShell 全链仍待评测。详见 [`docs/p08-p09-live-report.md`](docs/p08-p09-live-report.md)。
+- **B 类 pivot**：见上节与[实验记录](docs/bclass-live-pivot-20261224.md)、[最新排练审计](docs/bclass-demo-assets/rehearsal-evidence.md)。实验性自主 pivot 的规划与收尾可靠性仍在改进，单次工具级成功不作为稳定度承诺。
+
+### 已知边界
+
+- **本地单用户**：Web/API 默认无登录鉴权且监听 loopback；修改监听地址或暴露端口属于额外部署决策，需自行加访问控制。
+- **不是强隔离沙箱母体**：scope、审批、白名单与 Docker egress 降低越界风险，但运行在本机 Docker 的 attacker 与宿主并非不可逃逸的对抗级隔离；仅运行可信工具与代码。
+- **Agent 自主性有波动**：步数、预算、模型规划与上下文长度都会影响结果；自定义会话 `success=false + agent_finished` 属模式语义，评审看真实工具证据而非单一布尔值。
+- **插件构建/健康检查不等于运行时可达**：如 `meg` 已就绪但 per-session 调用报 `network unreachable`、退出码仍为 0；候选初判也不等于适配成功（`httprobe` 旧 Dockerfile 超时）。
+- **报告是证据归纳**：不是自动 ATT&CK 映射，也不替代人工复核；人工复核状态独立保存。
+- **许可未声明**：仓库当前没有 `LICENSE`/`COPYING` 文件，`pyproject.toml` 也无 license 字段；代码、文档、截图与发布件若要再利用或再分发，请先与维护者确认许可。
+
+---
+
+## 文档地图
+
+| 想了解什么 | 先读 |
+| --- | --- |
+| **当前版本改了什么** | [0.6.4 发布说明](docs/0.6.4-release-notes.md) |
+| **完整功能与界面手册** | [0.6.3 用户手册](docs/0.6.3-user-manual.md)（0.6.4 在其上增量，最新差异看发布说明） |
+| **B 类 VMware 日常运维** | [使用说明 PDF](docs/bclass-vmware-lab-manual.pdf) · [Markdown](docs/bclass-vmware-lab-manual.md) |
+| **组员分工展示与截图** | [三幕演示指南 PDF](docs/bclass-team-demo-guide.pdf) · [Markdown](docs/bclass-team-demo-guide.md) |
+| **绿色离线包验证** | [0.6.4 绿色包实测](docs/green-release-validation-20261224.md) · [成本与设计估算](docs/green-release-estimate.md) |
+| **新机器/开发环境部署** | [新机器部署](docs/new-machine-deployment.md) · [发布打包说明](docs/release/README.md)（0.6.3 基线段落保留） |
+| **课程 Pre / 报告与展示** | [课程指南](docs/course/README.md) · [零基础组员入门（0.6.3 版，交互基础仍适用）](docs/team-onboarding.md) · [对应 DOCX](docs/team-onboarding.docx) |
+| **插件、工具与 API 契约** | [0.6.3 API 契约](docs/0.6.3-api-contract.md) · [0.6.3 实现计划](docs/0.6.3-implementation-plan.md) · [工具接入设计](docs/s12a-platform.md) |
+| **B 类真实记录与实验床设计** | [B 类 live 记录](docs/bclass-live-pivot-20261224.md) · [VMware 横移实验指南](docs/lateral-movement-vm-lab.md) · [排练证据审计](docs/bclass-demo-assets/rehearsal-evidence.md) |
+| **抓包原始材料** | [侦查凭证](docs/bclass-demo-assets/recon-evidence.md) · [逐帧核对表](docs/bclass-demo-assets/recon-packets.txt) · [pcapng](docs/bclass-demo-assets/recon-wire.pcapng) |
+| **P08/P09 结果与限制** | [P08/P09 live 报告](docs/p08-p09-live-report.md) |
+| **历史评测、调研与审计** | [S9 评测](docs/s9-evaluation.md) · [失败分析](eval/failure_analysis.md) · [0.6.0 调研](docs/research-0.5.0-benchmark.md) · [0.6.3 审计](docs/audit-0.6.3.md) · [架构/API 各版本契约](docs/) |
+
+---
+
+## 项目结构
 
 ```text
 mini-cochise/
-├─ .env.example
-├─ pyproject.toml
-├─ configs/
-├─ docs/
-├─ eval/
-├─ lab/                # 目标 VM Compose、Audit API、attacker 容器
-├─ logs/
-├─ scripts/
-├─ src/mini_cochise/
-├─ tasks/
-└─ tests/
+├─ src/mini_cochise/          # Python 后端：Agent 内核、API、工具、资产、报告、MCP、插件服务
+├─ web/                       # React 19 + TypeScript + Vite 前端源码与截图
+├─ lab/                       # attacker Docker/compose、egress-proxy Go 源码、目标 VM 实验床
+├─ tasks/                     # 任务 manifest（含正式 P01–P12）
+├─ configs/                   # 运行、演示与评测 YAML
+├─ demo/acme/                 # 零 VMware 的本地静态演示靶标
+├─ eval/                      # 评测配置、结果与失败分析
+├─ scripts/                   # start/demo/check_env/package_green_release 等 PowerShell/Python 工具
+├─ tests/                     # pytest：单元、集成、安全修复、权限、MCP、pivot、host 模式
+├─ docs/                      # 用户手册、部署、发布验证、B 类实训 PDF 与证据资产、研究/审计档案
+├─ release/                   # 本地生成的发布 ZIP（.gitignore，不随源码 Git 跟踪）
+├─ logs/                      # 默认数据目录：项目/会话/报告/密钥库/资产（运行时生成，主内容忽略）
+├─ tools_cache/               # 插件克隆/构建/任务缓存（运行时生成，忽略）
+├─ .env.example               # 模型与实验环境变量样例
+├─ pyproject.toml / uv.lock   # Python 版本与锁定依赖
+└─ README.md
 ```
 
-## 配置
+运行生成物（`.env`、`logs/` 实例、`tools_cache/`、`release/`、`node_modules/`、`.venv/`、`.pytest-tmp/`）不进入 Git；仓库中的截图、pcapng、Markdown 与 PDF 是可审阅的交付文档。
 
-复制 `.env.example` 为 `.env` 后填入自己的模型、API Key 与 `TARGET_VM_IP` 等靶场变量；不要提交 `.env`。
+---
+
+## 开发、测试与发布
+
+```powershell
+# 全量后端测试；当前记录 480 passed, 2 skipped
+uv run pytest -q
+
+# 前端类型检查 + 生产构建
+Set-Location .\web
+npm run build
+Set-Location ..
+
+# 重新运行本地绿色包构建（适用于已准备好 Portable Python、前端产物、工具路径的构建机）
+uv run python scripts\package_green_release.py --skip-build
+```
+
+- **版本来源**：`pyproject.toml`、`src/mini_cochise/__init__.py`、前端 `package.json`/lock、MCP clientInfo、页面标题与发布说明统一 0.6.4。
+- **默认数据**：`logs/`；可用 `MINI_COCHISE_DATA_DIR` 或设置页修改。项目按 `logs/projects/<project_id>/` 存 `project.json`、`sessions/*.json|jsonl`、会话 KB/压缩状态、MCP 审计/artifacts、reports；旧 `logs/workspace/` 与 `logs/sessions/` 仍可读并提供迁移。
+- **实时运行面**：`MINI_COCHISE_PER_SESSION_RUNTIME=1` 为默认，启动脚本自动构建 `mini-cochise-egress-proxy:local` 并创建每会话 attacker；设为 0 回退共享 `mini-attacker`，隔离较弱，不建议演示使用。
+- **发布入口**：仓库保留 `scripts/package_green_release.py`、`scripts/package_release.py`、`docs/release/README.md` 与本地 `release/` 记录；是否上传二进制到 GitHub Releases 属于发布操作，与源码 Git 内容相互独立。当前 `main` 处于 0.6.4 发布线。
+
+---
+
+## 数据、隐私与许可
+
+- **实验数据是合成的，但轨迹仍可能敏感**：示例账号、内网 token 是本地 fixture；真实任务日志可能包含目标响应、Cookie、token、路径、模型输出与费用。默认日志脱敏只覆盖模型摘要中的部分字段，原始 `tool_result` 为复核需要保留原值；对外分享前按[使用说明第 12 节](docs/bclass-vmware-lab-manual.md#12-实验数据与对外分享)处理 token、密钥、截图与无关桌面窗口。
+- **密钥管理**：API Key 只写不读，供应商配置/密钥保存在数据目录；`.env`、`logs/`、`configs/storage.json` 均在忽略规则内。不要把真实密钥或私有目标日志提交到 Git。
+- **许可状态**：当前仓库未包含 `LICENSE`/`COPYING`，`pyproject.toml` 未声明 `license`；未声明开源许可前默认保留权利。若计划公开复用、分发或商业化，请先补充明确的许可文件并确认第三方依赖/字体/工具的再分发条款。
+- **第三方工具**：绿色包内 Nmap、ffuf、sqlmap、curl 等保留各自许可证与声明（见包内 `THIRD-PARTY-NOTICES.md` 与 `licenses`）；插件代码从公开仓库接入时按其原始许可证管理，接入前核对许可证与供应链可信度。
+
+---
+
+**Mini Cochise 0.6.4** — *让 Agent 的每一步真实发生、留下证据、接受复核。*
