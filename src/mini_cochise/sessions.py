@@ -20,7 +20,13 @@ from typing import Any, Literal
 from .assets import AssetObservation
 from .controller import run_task
 from .graph import build_session_graph, merge_graphs
-from .lab import ATTACKER_WORKSPACE, DEFAULT_ATTACKER_CONTAINER, PROJECT_ROOT
+from .lab import (
+    ATTACKER_WORKSPACE,
+    DEFAULT_ATTACKER_CONTAINER,
+    PROJECT_ROOT,
+    execution_mode_from_env,
+    host_workspace_root,
+)
 from .layout import DataLayout, is_safe_id, safe_move, safe_remove
 from .llm_client import LLMClient, LLMConfigurationError, LLMConfig, LLMClientError
 from .logger import EventLogger
@@ -313,7 +319,17 @@ class SessionManager:
             runtime_enabled = (
                 os.environ.get("MINI_COCHISE_PER_SESSION_RUNTIME", "").strip() == "1"
             )
+        self.execution_mode = execution_mode_from_env()
+        if self.execution_mode == "host":
+            # Host mode runs tools directly on the operator machine: no Docker
+            # containers and therefore no per-session runtime containers.
+            runtime_enabled = False
         self.runtime_enabled = bool(runtime_enabled)
+        if self.execution_mode == "host":
+            try:
+                self._host_workspace_root().mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
         self.runtime_factory = runtime_factory
         self._runtime: Any = None
         self.projects = ProjectStore(self.data_root)
@@ -342,6 +358,14 @@ class SessionManager:
         self.mcp = self.mcp_service
         self.session_store = SessionStore(self.data_root)
         self._load_history()
+
+    def _host_workspace_root(self) -> Path:
+        """Writable host workspace root for offline/host execution mode."""
+
+        root = host_workspace_root()
+        if root is None:
+            root = (self.data_root / "host-workspace").resolve()
+        return root
 
     # ------------------------------------------------------------------ persistence
     def _load_history(self) -> None:
@@ -1188,6 +1212,34 @@ class SessionManager:
             return self.tools_factory(task)
         if not is_safe_id(state.id):
             raise ValueError("invalid session id for console workspace")
+        if self.execution_mode == "host":
+            workspace_dir = self._host_workspace_root() / "sessions" / state.id
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+            with state.lock:
+                scope = list(state.scope)
+            from .mcp_service import McpContext
+
+            mcp_context = McpContext(
+                session_id=state.id,
+                container="",
+                workspace=str(workspace_dir),
+                scope=tuple(scope),
+                artifact_dir=Path(state.log_file).parent / "console-mcp",
+            )
+            return ToolRegistry(
+                attacker_container="",
+                workspace_dir=workspace_dir,
+                container_workspace="/workspace",
+                scope=scope,
+                task=None,
+                tasks_dir=self.tasks_dir,
+                external_service=self.external_tool_service,
+                disabled_builtin_tools=self.settings_store.disabled_builtin_tools(),
+                mcp_service=self.mcp_service,
+                mcp_context=mcp_context,
+                stop_event=threading.Event(),
+                execution_mode="host",
+            )
         workspace_dir = Path(ATTACKER_WORKSPACE) / "sessions" / state.id
         workspace_dir.mkdir(parents=True, exist_ok=True)
         container_workspace = f"/workspace/sessions/{state.id}"
@@ -2538,30 +2590,40 @@ class SessionManager:
             else:
                 if not is_safe_id(state.id):
                     raise RuntimeError("invalid session id for per-session workspace")
-                workspace_dir = Path(ATTACKER_WORKSPACE) / "sessions" / state.id
-                if use_runtime:
-                    runtime = self._runtime_instance()
-                    runtime_handle = runtime.start(
-                        session_id=state.id,
-                        task=task,
-                        workspace_dir=workspace_dir,
-                        image=None,
-                        proxy_image=None,
-                        egress_network=None,
+                if self.execution_mode == "host":
+                    workspace_dir = (
+                        self._host_workspace_root() / "sessions" / state.id
                     )
-                    workspace_dir = Path(runtime_handle.workspace_dir)
-                    attacker_container = str(runtime_handle.container_name)
-                    container_workspace = "/workspace"
-                else:
                     workspace_dir.mkdir(parents=True, exist_ok=True)
-                    attacker_container = DEFAULT_ATTACKER_CONTAINER
-                    container_workspace = f"/workspace/sessions/{state.id}"
+                    attacker_container = ""
+                    container_workspace = "/workspace"
+                    mcp_workspace = str(workspace_dir)
+                else:
+                    workspace_dir = Path(ATTACKER_WORKSPACE) / "sessions" / state.id
+                    if use_runtime:
+                        runtime = self._runtime_instance()
+                        runtime_handle = runtime.start(
+                            session_id=state.id,
+                            task=task,
+                            workspace_dir=workspace_dir,
+                            image=None,
+                            proxy_image=None,
+                            egress_network=None,
+                        )
+                        workspace_dir = Path(runtime_handle.workspace_dir)
+                        attacker_container = str(runtime_handle.container_name)
+                        container_workspace = "/workspace"
+                    else:
+                        workspace_dir.mkdir(parents=True, exist_ok=True)
+                        attacker_container = DEFAULT_ATTACKER_CONTAINER
+                        container_workspace = f"/workspace/sessions/{state.id}"
+                    mcp_workspace = container_workspace
                 from .mcp_service import McpContext
 
                 mcp_context = McpContext(
                     session_id=state.id,
                     container=attacker_container,
-                    workspace=container_workspace,
+                    workspace=mcp_workspace,
                     scope=tuple(
                         task.scope + (task.target.scope if task.target else [])
                     ),
@@ -2579,6 +2641,7 @@ class SessionManager:
                     mcp_context=mcp_context,
                     stop_event=state.stop_event,
                     session_id=state.id,
+                    execution_mode=self.execution_mode,
                 )
             # Attach the live registry/context so PATCH /api/sessions/{id} can
             # re-bind scope for subsequent tool calls of this running session.

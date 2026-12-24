@@ -8,6 +8,8 @@ Windows 上的单机红队 Agent 工作台。默认打开 **http://127.0.0.1:916
 
 **0.6.4 更新重点**：自然语言 GitHub 插件发现/候选选择/审批后接入；自定义会话的 `search_github_plugins`、`request_plugin_install` 与实验性 `pivot_open`/`pivot_close`/`pivot_status` SSH SOCKS 网络 pivot；P08/P09 相关修复（token_hash 候选自动捕获提交、带 Cookie/CSRF/提交按钮自动补全的 `http_request(auto_form=True)`）；新增 VMware B 类实验与绿色 release 估算文档。完整清单见 `docs/0.6.4-release-notes.md`。
 
+**主推全量离线绿色包**：`release/mini-cochise-0.6.4-green-full-windows-x64.zip`（Windows x64，约 129.35 MiB，解压约 366 MiB）。解压后直接运行 `Start-MiniCochise.cmd`，不需要安装 Docker Desktop、uv、Node/npm 或系统 Python。包内包含便携 CPython 3.12/依赖、预构建前端、Nmap、ffuf、sqlmap、curl，以及宿主机 `host` 执行模式。它没有容器隔离，`run_shell` 为可选 PowerShell 直执行；Docker 插件、容器态 MCP 和 VM/B 类 pivot 不在绿色包内启用。旧的 `package_release.py` 生成的是需要 Docker/uv/Node 的源码维护发布 ZIP，不等同于该绿色包。
+
 以下为 0.6.3 基线能力（0.6.4 继续保留）：
 
 0.6.3 在 0.6.2 基础上重点把 MCP 升级为可治理的持久执行层，并接入 Streamable HTTP：

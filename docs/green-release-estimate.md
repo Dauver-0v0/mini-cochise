@@ -6,6 +6,8 @@
 
 > **2026-12-24 B 类 pivot 补充**：随后合入的 SSH SOCKS pivot 在 attacker 镜像新增 `openssh-client-default`、`sshpass`、`socat`、`proxychains-ng`；重建后的 `mini-cochise-attacker:local` 为 **305,943,682 bytes ≈ 291.8 MiB**（较上文实测旧镜像 +约 6.1 MiB）。这不会改变绿色包 115–150 MiB 等量级估算；若绿色宿主机模式需要保留 SSH pivot，还需另行选配 Windows OpenSSH/plink 客户端或明确降级 B 类能力。
 
+> **实施结果（2026-12-24 下午）**：已按推荐的 **A 全量离线工具版** 落地 `scripts/package_green_release.py`（`MINI_COCHISE_EXECUTION_MODE=host`、随包便携 Python/前端/原生工具/启动器）。实际构建 ZIP **135,629,066 bytes ≈ 129.35 MiB**，解压约 **366.2 MiB / 14,721 文件**，落在预测 140–190 MiB 下方（本机 sqlmap/ffuf 版本较新且未附带 tests/docs）。详细验证与注意项见 [green-release-validation-20261224.md](green-release-validation-20261224.md)。本文以下数字保留为事前估算基线。
+
 ## 0. 结论速览
 
 **当前 release 不是绿色包。** 现有 0.6.3 ZIP 只有 **1,029,341 bytes（约 0.98 MiB）**，不含 `.venv`、`node_modules` 和 Docker 镜像；启动仍依赖外部 Docker Desktop，首次还要 `uv sync`，并且环境脚本强制检查 `node`/`npm`（源码见 §2.4）。

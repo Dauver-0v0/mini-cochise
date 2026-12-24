@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import shlex
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -21,6 +22,55 @@ ATTACKER_COMPOSE = PROJECT_ROOT / "lab" / "attacker.compose.yml"
 ATTACKER_WORKSPACE = PROJECT_ROOT / "lab" / "attacker" / "workspace"
 DEFAULT_ATTACKER_CONTAINER = "mini-attacker"
 DEFAULT_TARGET_LAB_DIR = "/opt/mini-cochise-lab"
+EXECUTION_MODES = ("docker", "host")
+
+
+def execution_mode_from_env() -> str:
+    """Resolve the runtime execution backend from ``MINI_COCHISE_EXECUTION_MODE``.
+
+    Only the explicit value ``host`` enables the offline host-tool mode; an
+    unset/empty/unknown value keeps the historical Docker behaviour.
+    """
+
+    raw = os.environ.get("MINI_COCHISE_EXECUTION_MODE", "").strip().lower()
+    return "host" if raw == "host" else "docker"
+
+
+def normalize_execution_mode(value: str | None) -> str:
+    if value is None:
+        return execution_mode_from_env()
+    mode = str(value).strip().lower()
+    if not mode:
+        return "docker"
+    if mode not in EXECUTION_MODES:
+        raise ValueError("execution_mode must be 'docker' or 'host'")
+    return mode
+
+
+def host_shell_enabled() -> bool:
+    """Host PowerShell execution is opt-in, even when host mode is active."""
+
+    return os.environ.get("MINI_COCHISE_ALLOW_HOST_SHELL", "").strip() == "1"
+
+
+def host_workspace_root() -> Path | None:
+    raw = os.environ.get("MINI_COCHISE_HOST_WORKSPACE", "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def resolve_host_curl() -> str:
+    """Return the bundled/system curl executable used by host-mode HTTP tools."""
+
+    configured = os.environ.get("MINI_COCHISE_HOST_CURL", "").strip().strip('"')
+    if configured:
+        return configured
+    found = shutil.which("curl.exe") or shutil.which("curl")
+    if found:
+        return found
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return str(Path(system_root) / "System32" / "curl.exe")
 
 
 class LabError(RuntimeError):

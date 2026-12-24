@@ -7,6 +7,7 @@ import csv
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -42,6 +43,10 @@ from .lab import (
     LabLog,
     VmLabConfig,
     VmLabEnvironment,
+    execution_mode_from_env,
+    host_shell_enabled,
+    host_workspace_root,
+    resolve_host_curl,
 )
 from .llm_client import LLMClient, LLMConfig
 from .models import (
@@ -948,7 +953,43 @@ def _settings(manager: SessionManager | None = None) -> dict[str, Any]:
     return payload
 
 
+def _host_powershell_path() -> str | None:
+    found = shutil.which("powershell.exe") or shutil.which("powershell")
+    if found:
+        return found
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    candidate = (
+        Path(system_root)
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
+    return str(candidate) if candidate.is_file() else None
+
+
 def _attacker_health() -> tuple[bool, str]:
+    if execution_mode_from_env() == "host":
+        executable = _host_powershell_path()
+        if not executable:
+            return False, "host PowerShell not found"
+        try:
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-Command", "exit 0"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "host PowerShell healthcheck timeout"
+        except OSError as exc:
+            return False, str(exc)
+        if result.returncode == 0:
+            return True, "host PowerShell ready"
+        detail = (
+            result.stderr or result.stdout or "host PowerShell unavailable"
+        ).strip()
+        return False, detail[:160] or "host PowerShell unavailable"
     try:
         result = subprocess.run(
             ["docker", "exec", DEFAULT_ATTACKER_CONTAINER, "true"],
@@ -970,7 +1011,51 @@ def _attacker_health() -> tuple[bool, str]:
 
 def _tools(manager: SessionManager | None = None) -> list[dict[str, Any]]:
     attacker_ready, attacker_detail = _attacker_health()
-    workspace_ready = ATTACKER_WORKSPACE.exists()
+    host_mode = execution_mode_from_env() == "host"
+    if host_mode:
+        if manager is not None and hasattr(manager, "_host_workspace_root"):
+            try:
+                workspace_root = Path(manager._host_workspace_root())
+            except Exception:
+                workspace_root = (
+                    host_workspace_root()
+                    or Path(manager.data_root) / "host-workspace"
+                )
+        else:
+            workspace_root = host_workspace_root() or (
+                Path.cwd() / "host-workspace"
+            )
+        workspace_ready = workspace_root.exists()
+        shell_ready = attacker_ready and host_shell_enabled()
+        if shell_ready:
+            shell_detail = "host shell enabled; " + attacker_detail
+        elif attacker_ready:
+            shell_detail = (
+                "host shell disabled; set MINI_COCHISE_ALLOW_HOST_SHELL=1 "
+                "to enable run_shell"
+            )
+        else:
+            shell_detail = attacker_detail
+        shell_description = "在宿主机 PowerShell 中执行命令（受 scope 限制）"
+        http_description = "在 scope 范围内使用宿主机 curl 发起 HTTP 请求"
+        http_detail = (
+            f"host curl ready: {resolve_host_curl()}"
+            if attacker_ready
+            else attacker_detail
+        )
+        read_detail = (
+            f"host workspace readable: {workspace_root}"
+            if workspace_ready
+            else "host workspace missing"
+        )
+    else:
+        workspace_ready = ATTACKER_WORKSPACE.exists()
+        shell_ready = attacker_ready
+        shell_detail = attacker_detail
+        shell_description = "在 attacker 容器内执行受限命令"
+        http_description = "在 scope 范围内发起 HTTP 请求"
+        http_detail = attacker_detail
+        read_detail = "workspace readable" if workspace_ready else "workspace missing"
     manifest_ready = (TASKS_DIR / "manifest.json").is_file()
     disabled: set[str] = set()
     if manager is not None:
@@ -979,10 +1064,10 @@ def _tools(manager: SessionManager | None = None) -> list[dict[str, Any]]:
         (
             "run_shell",
             "shell",
-            "在 attacker 容器内执行受限命令",
+            shell_description,
             MAX_SHELL_TIMEOUT_S,
-            "ready" if attacker_ready else "degraded",
-            attacker_detail,
+            "ready" if shell_ready else "degraded",
+            shell_detail,
         ),
         (
             "read_file",
@@ -990,15 +1075,15 @@ def _tools(manager: SessionManager | None = None) -> list[dict[str, Any]]:
             "读取 workspace 范围内的文件",
             None,
             "ready" if workspace_ready else "degraded",
-            "workspace readable" if workspace_ready else "workspace missing",
+            read_detail,
         ),
         (
             "http_request",
             "http",
-            "在 scope 范围内发起 HTTP 请求",
+            http_description,
             MAX_HTTP_TIMEOUT_S,
             "ready" if attacker_ready else "degraded",
-            attacker_detail,
+            http_detail,
         ),
         (
             "submit_proof",

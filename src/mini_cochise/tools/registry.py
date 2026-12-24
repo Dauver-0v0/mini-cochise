@@ -7,6 +7,7 @@ import json
 import math
 import re
 import shlex
+import tempfile
 import threading
 import time
 import uuid
@@ -25,6 +26,10 @@ from ..lab import (
     LabLog,
     SubprocessRunner,
     VmLabEnvironment,
+    execution_mode_from_env,
+    host_shell_enabled,
+    normalize_execution_mode,
+    resolve_host_curl,
 )
 from ..models import TaskManifest, ToolResult
 from ..tool_onboarding import GitHubToolService, ToolManifest, parse_github_url
@@ -203,8 +208,10 @@ class ToolRegistry:
         mcp_context: Any = None,
         stop_event: Any = None,
         session_id: str | None = None,
+        execution_mode: str | None = None,
     ) -> None:
         self.runner = runner or SubprocessRunner()
+        self.execution_mode = normalize_execution_mode(execution_mode)
         self.attacker_container = attacker_container
         self.workspace_dir = Path(workspace_dir).resolve()
         self.scope = list(scope or [])
@@ -254,6 +261,7 @@ class ToolRegistry:
         mcp_context: Any = None,
         stop_event: Any = None,
         session_id: str | None = None,
+        execution_mode: str | None = None,
     ) -> "ToolRegistry":
         return cls(
             runner=env.runner,
@@ -269,6 +277,9 @@ class ToolRegistry:
             mcp_context=mcp_context,
             stop_event=stop_event,
             session_id=session_id,
+            execution_mode=execution_mode
+            if execution_mode is not None
+            else execution_mode_from_env(),
         )
 
     @classmethod
@@ -289,6 +300,7 @@ class ToolRegistry:
         mcp_context: Any = None,
         stop_event: Any = None,
         session_id: str | None = None,
+        execution_mode: str | None = None,
     ) -> "ToolRegistry":
         scope: list[str] = list(task.scope)
         if task.target is not None:
@@ -311,6 +323,9 @@ class ToolRegistry:
             mcp_context=mcp_context,
             stop_event=stop_event,
             session_id=session_id,
+            execution_mode=execution_mode
+            if execution_mode is not None
+            else execution_mode_from_env(),
         )
 
     @staticmethod
@@ -372,6 +387,9 @@ class ToolRegistry:
         """Network pivots exist only for custom tasks that allow them."""
 
         if name not in PIVOT_TOOL_NAMES:
+            return False
+        if self.execution_mode == "host":
+            # Host mode has no Docker/SSH tunnel helper; never advertise pivots.
             return False
         if self.task is None or self.task.category != "custom-red-team":
             return False
@@ -524,6 +542,8 @@ class ToolRegistry:
             )
             return _fail("run_shell", f"scope guard rejected command: {scope_problem}")
         effective = min(float(timeout_s), MAX_SHELL_TIMEOUT_S)
+        if self.execution_mode == "host":
+            return self._run_shell_host(command, effective, started)
         shell_command = command
         if self.container_workspace and self.container_workspace != "/workspace":
             shell_command = f"cd {shlex.quote(self.container_workspace)} && {command}"
@@ -576,6 +596,90 @@ class ToolRegistry:
         )
         return tool_result
 
+    def _run_shell_host(
+        self, command: str, effective: float, started: float
+    ) -> ToolResult:
+        """Run a scope-checked command through host PowerShell (opt-in only)."""
+
+        network = "host-powershell"
+        if not host_shell_enabled():
+            self._log(
+                "run_shell",
+                False,
+                time.monotonic() - started,
+                network=network,
+                detail={
+                    "execution_mode": "host",
+                    "reason": "host_shell_disabled",
+                },
+            )
+            return _fail(
+                "run_shell",
+                "host shell execution is disabled; set "
+                "MINI_COCHISE_ALLOW_HOST_SHELL=1 to enable run_shell in host mode",
+            )
+        try:
+            self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._log(
+                "run_shell",
+                False,
+                time.monotonic() - started,
+                network=network,
+                detail={
+                    "execution_mode": "host",
+                    "reason": "workspace_unavailable",
+                },
+            )
+            return _fail("run_shell", f"host workspace is unavailable: {exc}")
+        argv = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            command,
+        ]
+        try:
+            result = self.runner.run(
+                argv, timeout_s=effective, cwd=str(self.workspace_dir)
+            )
+        except CommandTimeout as exc:
+            stdout, stdout_cut = _truncate(exc.stdout or "", MAX_SHELL_OUTPUT_CHARS)
+            stderr, stderr_cut = _truncate(exc.stderr or "", MAX_SHELL_OUTPUT_CHARS)
+            output = {
+                "exit_code": 124,
+                "stdout": stdout,
+                "stderr": stderr,
+                "truncated": stdout_cut or stderr_cut,
+            }
+            tool_result = _fail("run_shell", f"timeout after {effective:g}s", output)
+        except (LabError, OSError) as exc:
+            tool_result = _fail("run_shell", str(exc))
+        else:
+            stdout, stdout_cut = _truncate(result.stdout or "", MAX_SHELL_OUTPUT_CHARS)
+            stderr, stderr_cut = _truncate(result.stderr or "", MAX_SHELL_OUTPUT_CHARS)
+            output = {
+                "exit_code": result.exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "truncated": stdout_cut or stderr_cut,
+            }
+            ok = result.exit_code == 0
+            tool_result = ToolResult(
+                tool="run_shell",
+                ok=ok,
+                output=output,
+                error=None if ok else f"exit code {result.exit_code}",
+            )
+        self._log(
+            "run_shell",
+            tool_result.ok,
+            time.monotonic() - started,
+            network=network,
+            detail={"timeout_s": effective, "execution_mode": "host"},
+        )
+        return tool_result
+
     def _resolve_workspace_path(self, path: str) -> Path:
         if not isinstance(path, str) or not path.strip() or "\x00" in path:
             raise ValueError("path must be a non-empty string")
@@ -595,6 +699,11 @@ class ToolRegistry:
                 break
         if relative is None:
             if Path(path).is_absolute():
+                if self.execution_mode == "host":
+                    candidate = Path(path).resolve()
+                    if candidate.is_relative_to(self.workspace_dir):
+                        return candidate
+                    raise ValueError("path must be inside the host workspace")
                 raise ValueError("path must be inside the attacker workspace")
             relative = normalized
         if not relative:
@@ -712,6 +821,12 @@ class ToolRegistry:
                 final_url = f"{final_url}{separator}{urlencode(params, doseq=True)}"
         if not is_url_in_scope(final_url, self.scope):
             return _fail("http_request", "URL is not within the allowed scope")
+        if pivot_id and self.execution_mode == "host":
+            return _fail(
+                "http_request",
+                "pivot_id is not supported in host execution mode; "
+                "network pivots require Docker",
+            )
         pivot_socks_port: int | None = None
         if pivot_id:
             with self._pivot_lock:
@@ -740,11 +855,27 @@ class ToolRegistry:
         # auto_form=True).  auto_form remains the switch that enables HTML form
         # parsing and auto-submission for POST requests.
         use_cookie_jar = auto_form or bool(cookie_jar)
-        jar_path = (
-            f"/tmp/mc-http-{self._http_cookie_run_id}-{jar_name}.cookies"
-            if use_cookie_jar
-            else ""
-        )
+        if self.execution_mode == "host":
+            host_jar_path = (
+                Path(tempfile.gettempdir())
+                / f"mini-cochise-http-{self._http_cookie_run_id}"
+                / f"{jar_name}.cookies"
+            )
+            jar_path = str(host_jar_path) if use_cookie_jar else ""
+            if use_cookie_jar:
+                try:
+                    host_jar_path.parent.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    return _fail(
+                        "http_request",
+                        f"cannot prepare host cookie jar directory: {exc}",
+                    )
+        else:
+            jar_path = (
+                f"/tmp/mc-http-{self._http_cookie_run_id}-{jar_name}.cookies"
+                if use_cookie_jar
+                else ""
+            )
 
         def build_curl_args(
             target_url: str,
@@ -752,12 +883,15 @@ class ToolRegistry:
             request_headers: dict[str, str],
             data: str | None,
         ) -> list[str]:
-            args = [
-                "docker",
-                "exec",
-                self.attacker_container,
-                "curl",
-            ]
+            if self.execution_mode == "host":
+                args = [resolve_host_curl()]
+            else:
+                args = [
+                    "docker",
+                    "exec",
+                    self.attacker_container,
+                    "curl",
+                ]
             if pivot_socks_port is not None:
                 # Remote DNS through the SSH SOCKS tunnel; never via container DNS.
                 args += ["--socks5-hostname", f"127.0.0.1:{pivot_socks_port}"]
@@ -986,7 +1120,11 @@ class ToolRegistry:
             "http_request",
             tool_result.ok,
             time.monotonic() - started,
-            network="pivot" if pivot_socks_port is not None else "attacker->http",
+            network=(
+                "host->http"
+                if self.execution_mode == "host"
+                else ("pivot" if pivot_socks_port is not None else "attacker->http")
+            ),
             detail=detail,
         )
         return tool_result
@@ -1007,6 +1145,10 @@ class ToolRegistry:
         without an ``env=`` keyword fall back to ``-e SSHPASS=...``.
         """
 
+        if self.execution_mode == "host":
+            raise LabError(
+                "network pivot helpers are not supported in host execution mode"
+            )
         command = ["docker", "exec"]
         env: dict[str, str] | None = None
         if password:
@@ -1045,6 +1187,12 @@ class ToolRegistry:
     ) -> ToolResult:
         started = time.monotonic()
         tool = "pivot_open"
+        if self.execution_mode == "host":
+            return _fail(
+                tool,
+                f"{tool} is not supported in host execution mode; "
+                "network pivots require Docker",
+            )
         if not self._pivot_tool_available(tool):
             return _fail(tool, f"tool is not allowed for this task: {tool}")
         secret = password if isinstance(password, str) else ""
@@ -1206,6 +1354,12 @@ class ToolRegistry:
     def pivot_close(self, pivot_id: str = "") -> ToolResult:
         started = time.monotonic()
         tool = "pivot_close"
+        if self.execution_mode == "host":
+            return _fail(
+                tool,
+                f"{tool} is not supported in host execution mode; "
+                "network pivots require Docker",
+            )
         if not self._pivot_tool_available(tool):
             return _fail(tool, f"tool is not allowed for this task: {tool}")
         if not isinstance(pivot_id, str):
@@ -1309,6 +1463,12 @@ class ToolRegistry:
     def pivot_status(self, pivot_id: str = "") -> ToolResult:
         started = time.monotonic()
         tool = "pivot_status"
+        if self.execution_mode == "host":
+            return _fail(
+                tool,
+                f"{tool} is not supported in host execution mode; "
+                "network pivots require Docker",
+            )
         if not self._pivot_tool_available(tool):
             return _fail(tool, f"tool is not allowed for this task: {tool}")
         if not isinstance(pivot_id, str):
@@ -1625,6 +1785,12 @@ class ToolRegistry:
         return result
 
     def _call_pivot(self, tool: str, args: dict[str, Any] | None) -> ToolResult:
+        if self.execution_mode == "host":
+            return _fail(
+                tool,
+                f"{tool} is not supported in host execution mode; "
+                "network pivots require Docker",
+            )
         if not self._pivot_tool_available(tool):
             return _fail(tool, f"tool is not allowed for this task: {tool}")
         if args is None:
