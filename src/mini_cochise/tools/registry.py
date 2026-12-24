@@ -1926,6 +1926,37 @@ class ToolRegistry:
                 return f"external tool arguments blocked by scope guard: {violation}"
         return None
 
+    def _external_proxy_env(self) -> list[str]:
+        """Expose the scoped egress proxy to CLI plugins in per-session runtime.
+
+        External CLI plugins run in a sibling container sharing the per-session
+        attacker's network namespace.  That namespace is internal-only; without
+        the proxy variables a plain ``requests``/``urllib`` client tries a
+        direct route and fails.  The shared legacy attacker has no such proxy
+        and keeps its previous direct-network behaviour.
+        """
+
+        if (
+            self.execution_mode == "host"
+            or self.attacker_container == DEFAULT_ATTACKER_CONTAINER
+        ):
+            return []
+        proxy = "http://egress-proxy:3128"
+        return [
+            "-e",
+            f"HTTP_PROXY={proxy}",
+            "-e",
+            f"HTTPS_PROXY={proxy}",
+            "-e",
+            f"http_proxy={proxy}",
+            "-e",
+            f"https_proxy={proxy}",
+            "-e",
+            "NO_PROXY=localhost,127.0.0.1",
+            "-e",
+            "no_proxy=localhost,127.0.0.1",
+        ]
+
     def _call_external(self, manifest: ToolManifest, args: dict[str, Any]) -> ToolResult:
         started = time.monotonic()
         if manifest.adapter_type == "http_api":
@@ -1946,6 +1977,7 @@ class ToolRegistry:
         if scope_error is not None:
             return _fail(manifest.name, scope_error)
         timeout_s = max(1, int(manifest.timeout_s))
+        proxy_env = self._external_proxy_env()
         if manifest.adapter_type == "go_cli":
             if not manifest.artifact_path or not manifest.entrypoint:
                 return _fail(manifest.name, "go tool has no built artifact")
@@ -1963,6 +1995,7 @@ class ToolRegistry:
                 f"{artifact_dir}:/out:ro",
                 "-v",
                 f"{self.workspace_dir}:/workspace:ro",
+                *proxy_env,
                 manifest.runtime_image or "alpine:latest",
                 f"/out/{entry}",
                 *argv,
@@ -1971,6 +2004,11 @@ class ToolRegistry:
             if not manifest.artifact_path:
                 return _fail(manifest.name, "python tool has no source directory")
             repo_dir = self._project_path(manifest.artifact_path)
+            entry = manifest.entrypoint.strip()
+            if entry.startswith("python "):
+                entry = entry[len("python ") :].strip()
+            if not entry or "/" in entry or "\\" in entry or entry in {".", ".."}:
+                return _fail(manifest.name, "python_cli entrypoint is invalid")
             command = [
                 "docker",
                 "run",
@@ -1981,10 +2019,11 @@ class ToolRegistry:
                 f"{repo_dir}:/src:ro",
                 "-v",
                 f"{self.workspace_dir}:/workspace:ro",
+                *proxy_env,
                 manifest.runtime_image or "python:3.12-alpine",
                 "sh",
                 "-c",
-                'cd /src && python main.py "$@"',
+                f'cd /src && python "{entry}" "$@"',
                 "sh",
                 *argv,
             ]
@@ -1999,6 +2038,7 @@ class ToolRegistry:
                 f"container:{self.attacker_container}",
                 "-v",
                 f"{self.workspace_dir}:/workspace:ro",
+                *proxy_env,
                 manifest.runtime_image,
                 *argv,
             ]

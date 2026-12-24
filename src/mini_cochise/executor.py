@@ -230,7 +230,10 @@ def _mask_args(
     text = json.dumps(safe, ensure_ascii=False, default=str)
     text = redact_text(text, extra_secrets)
     text = _redact_proof_tokens(text)
-    return _truncate(text, 500)
+    # finish_task carries the operator-facing final conclusion.  Preserve
+    # enough of it for the evidence drawer/report to show actual proof values;
+    # other approval and tool-call cards keep the compact representation.
+    return _truncate(text, 2000 if tool == FINISH_TOOL else 500)
 
 
 def _tool_result_summary(result: ToolResult) -> str:
@@ -238,6 +241,19 @@ def _tool_result_summary(result: ToolResult) -> str:
         return _truncate(_redact_proof_tokens(f"error: {result.error}"), 500)
     output = result.output
     if isinstance(output, dict):
+        if result.tool == FINISH_TOOL:
+            safe = {
+                "status": output.get("status"),
+                "summary": _truncate(str(output.get("summary") or ""), 1800),
+            }
+            return _truncate(
+                redact_text(
+                    _redact_proof_tokens(
+                        json.dumps(safe, ensure_ascii=False, default=str)
+                    )
+                ),
+                2200,
+            )
         if result.tool == "read_file":
             safe = {key: value for key, value in output.items() if key != "content"}
             content = output.get("content")
@@ -247,6 +263,27 @@ def _tool_result_summary(result: ToolResult) -> str:
                     json.dumps(safe, ensure_ascii=False, default=str)
                 ),
                 500,
+            )
+        if "stdout" in output and "exit_code" in output:
+            stdout = str(output.get("stdout") or "")
+            stderr = str(output.get("stderr") or "")
+            safe = {
+                "exit_code": output.get("exit_code"),
+                "stdout": (
+                    stdout
+                    if len(stdout) <= 1400
+                    else stdout[:700] + "\n...[middle omitted]...\n" + stdout[-700:]
+                ),
+                "stderr": _truncate(stderr, 500),
+                "truncated": bool(output.get("truncated")),
+            }
+            return _truncate(
+                redact_text(
+                    _redact_proof_tokens(
+                        json.dumps(safe, ensure_ascii=False, default=str)
+                    )
+                ),
+                1800,
             )
         return _truncate(
             _redact_proof_tokens(
@@ -313,6 +350,30 @@ def _model_observation(tool: str, result: ToolResult) -> dict[str, Any]:
             if isinstance(content, str):
                 safe["content_preview"] = content[:2000]
                 safe["preview_truncated"] = len(content) > 2000
+            return {"tool": tool, "ok": True, "output": safe}
+        if "stdout" in output and "exit_code" in output:
+            # External plugin output.  For HTML diagnostics, expose visible
+            # text from both ends so proof at the bottom is not hidden behind
+            # long inline styles or markup.
+            stdout = str(output.get("stdout") or "")
+            stderr = str(output.get("stderr") or "")
+            visible = stdout
+            if "<" in stdout and ">" in stdout:
+                visible = re.sub(
+                    r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", visible
+                )
+                visible = re.sub(r"(?s)<[^>]+>", " ", visible)
+                visible = re.sub(
+                    r"\s+", " ", html_lib.unescape(visible)
+                ).strip()
+            safe = {
+                "exit_code": output.get("exit_code"),
+                "stdout_preview": visible[:1400],
+                "stderr_preview": _truncate(stderr, 500),
+                "truncated": bool(output.get("truncated")),
+            }
+            if len(visible) > 1400:
+                safe["stdout_preview_tail"] = visible[-1400:]
             return {"tool": tool, "ok": True, "output": safe}
         text = json.dumps(output, ensure_ascii=False, default=str)
         if len(text) > 1500:
@@ -599,12 +660,33 @@ class Executor:
                 if isinstance(raw_arguments, (list, dict, str))
                 else 0
             )
+            # External CLI/MCP tools return their useful observations in
+            # stdout/stderr, not in a structured built-in schema.  Keep a
+            # bounded, redacted excerpt in verified_facts so the next Planner
+            # round can consume real output (for example a plugin's uid/
+            # hostname proof or an internal host-discovery list) instead of
+            # seeing only a generic exit_code=0 record and repeating the call.
+            stdout_excerpt = _truncate(
+                redact_text(str(output.get("stdout") or "")), 2000
+            )
+            stderr_excerpt = _truncate(
+                redact_text(str(output.get("stderr") or "")), 1000
+            )
+            arguments_excerpt: list[str] = []
+            if isinstance(raw_arguments, (list, tuple)):
+                arguments_excerpt = [
+                    _truncate(redact_text(str(item)), 400)
+                    for item in raw_arguments[:16]
+                ]
             self.kb.add_fact(
                 type="tool_run",
                 value={
                     "tool": call.tool,
                     "argument_count": arg_count,
                     "exit_code": output.get("exit_code"),
+                    "arguments_excerpt": arguments_excerpt,
+                    "stdout_excerpt": stdout_excerpt,
+                    "stderr_excerpt": stderr_excerpt,
                 },
                 evidence_event=evidence_event,
                 confidence=0.6,

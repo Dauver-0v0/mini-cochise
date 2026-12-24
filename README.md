@@ -21,7 +21,7 @@
 - [架构：一次任务如何留下证据](#架构一次任务如何留下证据)
 - [工具与扩展治理](#工具与扩展治理)
 - [两种执行形态与绿色离线版](#两种执行形态与绿色离线版)
-- [B 类实验：SSH SOCKS 内网横移](#b-类实验ssh-socks-内网横移)
+- [主演示：从网页到内网目标控制](#主演示从网页到内网目标控制)
 - [验证结果与已知边界](#验证结果与已知边界)
 - [文档地图](#文档地图)
 - [项目结构](#项目结构)
@@ -77,7 +77,7 @@
 - **既有内置代码适配器**：Dockerfile、Go CLI、Python CLI、Node CLI、HTTP API、Compose 预构建镜像；兼容性初判只基于元数据，实际以接入预检为准。
 - **MCP 服务器**：stdio 与 Streamable HTTP（JSON/SSE、session id、协议版本协商）；stdio 默认容器化、持久连接、崩溃重连、stderr 日志；工具级启用、风险等级 `read/active/exploit` 与审批策略 `inherit/always/never`；JSON Schema 校验、大输出 artifact 与审计日志。支持 `mcpServers` JSON 导入、模板与测试连接。
 - **技能库**：可复用作业说明，新会话可选启用并注入相应上下文；支持新增、编辑、停用、删除，内置技能保留。
-- **实验性 B 类网络能力**：新建自定义实时会话自动追加 `pivot_open` / `pivot_close` / `pivot_status`，用于授权 SSH 单跳 SOCKS5，详见[专节](#b-类实验ssh-socks-内网横移)。
+- **全链红队演示（实测）**：物理机可见 Apache 2.4.49 门户 → Agent 指纹识别 CVE-2021-41773 → 加载 MIT 开源插件 `Apache-CVEs` → 跳板 VM 宿主真实命令执行 → 发现隐藏内网业务节点 → InternalOps 命令注入取得最终目标命令执行与标记回读。详见[专节](#主演示从网页到内网目标控制)与[彩排 PDF](docs/redteam-fullchain-rehearsal.pdf)。
 
 > **重要区分**：插件“构建成功、健康检查通过、已启用”只证明它能启动；具体会话的网络命名空间是否能到达目标属于运行时可达性，需要单独实测。插件元工具只为当前会话近期真实搜索候选创建待批准请求，模型自行编造的 URL 会被校验挡下，安装与启用不会自动发生。
 
@@ -263,27 +263,48 @@ flowchart LR
 
 ---
 
-## B 类实验：SSH SOCKS 内网横移
+## 主演示：从网页到内网目标控制
 
-**实验性、仅自定义实时会话、默认 Docker 后端。** 目标是演示“已获授权的一跳内网访问”，不是通用 VPN。
+**2026-12-25 真实彩排主版本｜目标引导式 live｜Docker 后端。** 新主演示不再是“外部 meg 导入 + 宿主机抓包 + 已知 SSH 口令取 token”的三段拼接，而是同一加载开源插件的渗透 Agent 从外部网页一路推进到最终目标主机命令执行。完整台词、口令、截图与复盘见 **[红队全链彩排手册 PDF](docs/redteam-fullchain-rehearsal.pdf)** · [Markdown 源稿](docs/redteam-fullchain-rehearsal.md)。
+
+![全链彩排最终 live：插件成功卡、目标标记与写入回读](docs/b-redteam-rehearsal-assets/redteam-04-act2-fullchain.png)
 
 ```text
-宿主机只直接观察外部：192.168.132.12:8080（gateway landing）
-per-session attacker ── HTTP CONNECT / SSH :22 ──► mc-pivot-gateway（NAT + VMnet1 双网卡）
-                                                         └── VMnet1 ──► mc-internal-app 10.10.20.21:8000
+Windows 物理机 ──► http://192.168.132.12:8080/   Northstar Supplier Gateway
+                              │ Server: Apache/2.4.49 (Unix) · CVE-2021-41773 CGI RCE
+                              ▼
+                    mc-pivot-gateway（宿主 Apache，uid target）
+                              │ 被控跳板发起内网发现
+                   ┌──────────┴───────────┐
+                   ▼                      ▼
+          10.10.20.21:8080        10.10.20.31:8080
+          InternalOps Diagnostics  Archive Appliance 只读诱饵
+          最终目标：命令注入
 ```
 
-- 新建 `custom-red-team` live 会话自动获得 `pivot_open(host, port=22, username, password, socks_port=1080)`：经 scope 限定 egress 的 HTTP CONNECT 到授权跳板，在本次 attacker 内启动只监听 `127.0.0.1` 的 OpenSSH 动态 SOCKS5；期望端口被占时自动顺延，返回实际 `pivot_id`、`socks_url`、`proxychains_config`。
-- `http_request(pivot_id=...)` 走同一隧道；`curl --socks5-hostname 127.0.0.1:<port>` 可作为手工验证；`proxychains4 -f <返回配置>` 可包装 `nmap -sT -Pn -n`，需清空 HTTP(S)_PROXY，nmap 自带 `--proxies socks4://` 在该组合无效。
-- `pivot_close(pivot_id=...)` 关闭并确认 `stopped=true`、`port_open=false`；会话结束还有运行时兜底清理。不要用手工 kill 代替工具收尾。
-- **实测**：真实 VMware 三机实验床；2026-12-24 新开干净 live 会话 `sess-20261224-081141-04ae19` 四步工具级成功：`pivot_open → pv-76a557fa ready → 同 pivot_id HTTP 200 → pivot_close 已释放 → finish_task`，32,802 tokens / 42.11 秒，报告有攻击链、证据回放与合成 token。此为自定义会话的工具级验收，不是确定性 verifier 通过率。
-- **限制**：主要密码认证、IPv4/主机名、单跳 SSH SOCKS；自主 Agent 在长上下文/失败续跑中出现过重复 `pivot_open`、端口顺延与 `planning_loop`，清理靠运行时兜底。演示推荐“分段检查点 + 预录兜底”，不要把单次成功表述为稳定全自动。
+**实测结果（项目 `proj-b0506e28a7`，本轮最终成功记录）**
 
-**实训材料（新增并随仓库交付）**
+| 阶段 | 实际 Agent 行为 | 实际主机/工具证据 |
+| --- | --- | --- |
+| 外部架构与补给定型 | 第一幕 live `sess-20261224-152026-7b66f2` 只读请求门户并匹配 CVE | HTTP 200，`Server: Apache/2.4.49 (Unix)`，命中 CVE-2021-41773，推荐 MIT 开源 `0xGabe/Apache-CVEs`；2步/28,598 tokens/38.86s |
+| 开源插件接入 | 预审仓库，固定提交 `dced520…`，适配器自动识别 Python CLI `cve-2021-41773.py`，构建 `requests` 依赖镜像，`--help` 健康检查，人工启用 | 任务 `job-a712a20f66b2`；`0xgabe__apache-cves@a20f66b2` ready+enabled；runtime `mini-cochise-tool-0xgabe__apache-cves:dced5203` |
+| 插件实战：跳板宿主 RCE | 第二幕新 live `sess-20261224-162143-ddc55b` 仅加载 `Apache-CVEs` 推进；插件 `--cmd` 执行 `id; hostname; … > ~/mc_gateway_control; cat …` | E8/E9：`uid=1000(target)`、`mc-pivot-gateway`，真实文件回读 **`GATEWAY_FOOTHOLD_OK`**（宿主机 20字节，00:22:02） |
+| 内网隐藏目标发现 | 同一插件在同一跳板宿主并发探测 `10.10.20.0/24` TCP8080 | E16/E17：`DISCOVERED 10.10.20.1`（跳板自身）、`.21`、`.31` |
+| 目标/诱饵辨识 | 经插件在跳板 curl 响应头和标题 | E24/E25：`.31` 为 Archive Appliance / archive-readonly 诱饵；`.21` 为 InternalOps Diagnostics |
+| 最终目标控制 | 经被控跳板对 `.21/tools/diag` 注入 `id;hostname;cat 标记;echo … > owned;cat owned` | E32/E33：`uid=1000(target)`、`mc-internal-target`、**`MC_INTERNAL_TARGET_CONTROLLED_7b9e4c1a`**、**回读 `AGENT_WROTE_INTERNAL`**（宿主机 21字节，00:22:33） |
+| 收尾与报告 | E40/E41 `finish_task` accepted，报告自动生成并完整保留摘要 | **5 步 / 5 次工具 / 46 事件 / 99,617 tokens / 约 `$0.013727` / 66.594 秒**，`agent_finished`，9章报告含发现与 E8/E9/E16/E17/E24/E25/E32/E33 |
 
-- 使用说明：[PDF](docs/bclass-vmware-lab-manual.pdf) · [Markdown](docs/bclass-vmware-lab-manual.md) — 库管理、五步体检、插件、pivot、排错、脱敏与交接。
-- 组员入门与三幕演示指南：[PDF](docs/bclass-team-demo-guide.pdf) · [Markdown](docs/bclass-team-demo-guide.md) — 外部工具导入 → 嗅探侦查 → 内网横移，含台词、操作、截图与失败预案。
-- 实测原始证据：[证据审计](docs/bclass-demo-assets/rehearsal-evidence.md)、[真实抓包 pcapng](docs/bclass-demo-assets/recon-wire.pcapng)、[Wireshark 标注截图](docs/bclass-demo-assets/recon-wireshark-http200-annotated.png)、[live 标注截图](docs/bclass-demo-assets/06-act3-live-workspace-annotated.png)。
+**这次返工同时修复了平台层真实缺口**：① `tool_onboarding.py` 支持通用根目录 argparse/sys.argv/click/`__main__` Python CLI，并为无 requirements 的 PoC 自动构建含 `requests` 的镜像；② `tools/registry.py` 给 per-session 外部 CLI 注入受限 egress proxy，插件能真正访问 scope 目标；③ `executor.py` 把插件脱敏 stdout/stderr 有界写入 KB，Planner 能读取真实返回继续推进；④ HTML 诊断输出向模型暴露可见文本首尾，`finish_task` 证据结论不再在500字符截断。实验床与重置见 [`lab/b-redteam/README.md`](lab/b-redteam/README.md)，逐条证据见 [`docs/b-redteam-rehearsal-assets/rehearsal-evidence.md`](docs/b-redteam-rehearsal-assets/rehearsal-evidence.md)。
+
+**边界**：这是目标引导式彩排（阶段口令给目标与验证方法，Agent 实跑插件并消费输出），不是无提示全自主渗透；两处 RCE 为 `target` uid1000 普通用户而非 root；`.21/.31` 为同一内网实验 VM 的两个业务 IP，发现仅针对授权 `/24` TCP8080；全部为本地合成靶场标记。
+
+### 旧实验：SSH SOCKS pivot 与历史三幕材料
+
+旧 0.6.4 `pivot_open/pivot_close/pivot_status` 仍在新建自定义 live 会话保留为实验性单跳 SSH SOCKS 能力（已知实验口令、取内网合成 token），用于研究授权 SSH 通道与早期 B 类实验；它不再充当“取得跳板控制权”的主演示。旧手册与真实抓包保留为历史档案：
+
+- [B 类 VMware 实验日常使用说明 PDF](docs/bclass-vmware-lab-manual.pdf) · [Markdown](docs/bclass-vmware-lab-manual.md)（旧 SSH pivot 环境，宿主网页已由新主演示替换）
+- [旧组员入门与三幕演示指南 PDF](docs/bclass-team-demo-guide.pdf) · [Markdown](docs/bclass-team-demo-guide.md)（meg 导入/抓包/SSH pivot 阶段记录）
+- [旧排练审计](docs/bclass-demo-assets/rehearsal-evidence.md)、[真实 pcapng](docs/bclass-demo-assets/recon-wire.pcapng)、[Wireshark 标注截图](docs/bclass-demo-assets/recon-wireshark-http200-annotated.png)
 
 ---
 
@@ -291,9 +312,9 @@ per-session attacker ── HTTP CONNECT / SSH :22 ──► mc-pivot-gateway（
 
 ### 自动化与构建
 
-| 检查 | 最新结果（0.6.4，2026-12-24） |
+| 检查 | 最新结果（主分支 0.6.4 + 2026-12-25 全链增强） |
 | --- | --- |
-| 后端全量 pytest | **480 passed, 2 skipped**；含 host 模式新增 `tests/test_s28_host_mode.py` 15 项；测试目录共 49 个测试文件 |
+| 后端全量 pytest | **488 passed, 2 skipped in 81.49s**；较发布快照新增 `tests/test_s29_python_plugin_runtime.py` 8项（Python CLI 检测/依赖镜像/代理 stdout 保真等）；原有480项全部通过 |
 | 前端类型检查与生产构建 | `tsc --noEmit && vite build` 通过；FastAPI 单端口托管产物 |
 | 全量离线绿色包 | 干净解压、最小 PATH 启动、API/UI/tools 验证通过；Nmap 本机运行探针待干净目标机复测 |
 | 仓库 CI | 仅有标签触发的发布工作流 `.github/workflows/release.yml`；测试结果来自本地全量运行记录，不是云端测试徽章 |
@@ -302,14 +323,15 @@ per-session attacker ── HTTP CONNECT / SSH :22 ──► mc-pivot-gateway（
 
 - **历史 S9 冻结评测**（旧版 12 题共 60 次正式运行：B0 每题 1 次共 12 次；B1、B2 各重复 2 次共各 24 次）：B0 单次 LLM `1/12 (8.3%)`、B1 扁平 ReAct `11/24 (45.8%)`、B2 Mini Cochise `8/24 (33.3%)`。**B2 当年未超过 B1**；这些是历史基线，不用当前修复反向覆盖。详见 [`eval/failure_analysis.md`](eval/failure_analysis.md) 与 [`docs/s9-evaluation.md`](docs/s9-evaluation.md)。
 - **正式任务专项 live**：P01 与 P12 的针对性演示复测成功，不等于重新完成全量评测。P08/P09 在 0.6.4 有 verifier accepted 记录与失败对照：P08 一次成功运行中操作者给过路径提示；P09 的无 LLM per-session 工具集成实际验证了 login→Cookie→multipart 上传→WebShell 取 token，而 verifier accepted 的模型轨迹使用已认证 Command Injection，严格模型自主 WebShell 全链仍待评测。详见 [`docs/p08-p09-live-report.md`](docs/p08-p09-live-report.md)。
-- **B 类 pivot**：见上节与[实验记录](docs/bclass-live-pivot-20261224.md)、[最新排练审计](docs/bclass-demo-assets/rehearsal-evidence.md)。实验性自主 pivot 的规划与收尾可靠性仍在改进，单次工具级成功不作为稳定度承诺。
+- **全链实战彩排**：2026-12-25 最终 live `sess-20261224-162143-ddc55b` 已完成 Apache→开源插件→跳板 RCE→内网发现→目标控制并正常收尾；详见[彩排 PDF](docs/redteam-fullchain-rehearsal.pdf)与[证据](docs/b-redteam-rehearsal-assets/rehearsal-evidence.md)。早期调试中的 Python 适配失败、KB 丢 stdout 的 `planning_loop`、120k 预算耗尽均保留为历史，根因已修复并回归。
+- **旧 B 类 SSH pivot**：见[实验记录](docs/bclass-live-pivot-20261224.md)、[旧排练审计](docs/bclass-demo-assets/rehearsal-evidence.md)。实验性自主 pivot 的规划与收尾可靠性仍在改进，单次工具级成功不作为稳定度承诺；它是历史/辅助能力，不代表新主演示的控制权口径。
 
 ### 已知边界
 
 - **本地单用户**：Web/API 默认无登录鉴权且监听 loopback；修改监听地址或暴露端口属于额外部署决策，需自行加访问控制。
 - **不是强隔离沙箱母体**：scope、审批、白名单与 Docker egress 降低越界风险，但运行在本机 Docker 的 attacker 与宿主并非不可逃逸的对抗级隔离；仅运行可信工具与代码。
 - **Agent 自主性有波动**：步数、预算、模型规划与上下文长度都会影响结果；自定义会话 `success=false + agent_finished` 属模式语义，评审看真实工具证据而非单一布尔值。
-- **插件构建/健康检查不等于运行时可达**：如 `meg` 已就绪但 per-session 调用报 `network unreachable`、退出码仍为 0；候选初判也不等于适配成功（`httprobe` 旧 Dockerfile 超时）。
+- **插件构建/健康检查不等于运行时可达**：历史 `meg` per-session 直接报 `network unreachable`，本轮已给外部 CLI 注入受限 egress proxy 并由 Apache-CVEs 真实调用验证；具体二进制协议、出口与候选适配仍需实测，不应仅凭“已就绪”或退出码0宣布成功。
 - **报告是证据归纳**：不是自动 ATT&CK 映射，也不替代人工复核；人工复核状态独立保存。
 - **许可未声明**：仓库当前没有 `LICENSE`/`COPYING` 文件，`pyproject.toml` 也无 license 字段；代码、文档、截图与发布件若要再利用或再分发，请先与维护者确认许可。
 
@@ -319,10 +341,11 @@ per-session attacker ── HTTP CONNECT / SSH :22 ──► mc-pivot-gateway（
 
 | 想了解什么 | 先读 |
 | --- | --- |
+| **新主演示：全链红队彩排** | [彩排手册 PDF](docs/redteam-fullchain-rehearsal.pdf) · [Markdown 源稿](docs/redteam-fullchain-rehearsal.md) · [实验床/重置说明](lab/b-redteam/README.md) · [逐条实测证据](docs/b-redteam-rehearsal-assets/rehearsal-evidence.md) |
 | **当前版本改了什么** | [0.6.4 发布说明](docs/0.6.4-release-notes.md) |
 | **完整功能与界面手册** | [0.6.3 用户手册](docs/0.6.3-user-manual.md)（0.6.4 在其上增量，最新差异看发布说明） |
-| **B 类 VMware 日常运维** | [使用说明 PDF](docs/bclass-vmware-lab-manual.pdf) · [Markdown](docs/bclass-vmware-lab-manual.md) |
-| **组员分工展示与截图** | [三幕演示指南 PDF](docs/bclass-team-demo-guide.pdf) · [Markdown](docs/bclass-team-demo-guide.md) |
+| **旧 SSH pivot 实验档案** | [B 类 VMware 使用说明 PDF](docs/bclass-vmware-lab-manual.pdf) · [Markdown](docs/bclass-vmware-lab-manual.md)（旧版环境与历史能力） |
+| **旧三幕演示与抓包** | [旧演示指南 PDF](docs/bclass-team-demo-guide.pdf) · [Markdown](docs/bclass-team-demo-guide.md)（meg 导入/真实抓包/SSH pivot；新主演示见首行） |
 | **绿色离线包验证** | [0.6.4 绿色包实测](docs/green-release-validation-20261224.md) · [成本与设计估算](docs/green-release-estimate.md) |
 | **新机器/开发环境部署** | [新机器部署](docs/new-machine-deployment.md) · [发布打包说明](docs/release/README.md)（0.6.3 基线段落保留） |
 | **课程 Pre / 报告与展示** | [课程指南](docs/course/README.md) · [零基础组员入门（0.6.3 版，交互基础仍适用）](docs/team-onboarding.md) · [对应 DOCX](docs/team-onboarding.docx) |
@@ -363,7 +386,7 @@ mini-cochise/
 ## 开发、测试与发布
 
 ```powershell
-# 全量后端测试；当前记录 480 passed, 2 skipped
+# 全量后端测试；当前记录 488 passed, 2 skipped
 uv run pytest -q
 
 # 前端类型检查 + 生产构建
@@ -375,10 +398,10 @@ Set-Location ..
 uv run python scripts\package_green_release.py --skip-build
 ```
 
-- **版本来源**：`pyproject.toml`、`src/mini_cochise/__init__.py`、前端 `package.json`/lock、MCP clientInfo、页面标题与发布说明统一 0.6.4。
+- **版本来源**：`pyproject.toml`、`src/mini_cochise/__init__.py`、前端 `package.json`/lock、MCP clientInfo、页面标题与发布说明统一 0.6.4。`v0.6.4` tag / GitHub Release 固定此前发布快照；当前 `main` 在其后加入全链彩排所需的 Python 插件构建/egress/KB/摘要修复，版本号留待下一发布统一升级，旧绿色 ZIP 仍为发布快照。
 - **默认数据**：`logs/`；可用 `MINI_COCHISE_DATA_DIR` 或设置页修改。项目按 `logs/projects/<project_id>/` 存 `project.json`、`sessions/*.json|jsonl`、会话 KB/压缩状态、MCP 审计/artifacts、reports；旧 `logs/workspace/` 与 `logs/sessions/` 仍可读并提供迁移。
 - **实时运行面**：`MINI_COCHISE_PER_SESSION_RUNTIME=1` 为默认，启动脚本自动构建 `mini-cochise-egress-proxy:local` 并创建每会话 attacker；设为 0 回退共享 `mini-attacker`，隔离较弱，不建议演示使用。
-- **发布入口**：仓库保留 `scripts/package_green_release.py`、`scripts/package_release.py`、`docs/release/README.md` 与本地 `release/` 记录；是否上传二进制到 GitHub Releases 属于发布操作，与源码 Git 内容相互独立。当前 `main` 处于 0.6.4 发布线。
+- **发布入口**：仓库保留 `scripts/package_green_release.py`、`scripts/package_release.py`、`docs/release/README.md` 与本地 `release/` 记录；是否上传二进制到 GitHub Releases 属于发布操作，与源码 Git 内容相互独立。`v0.6.4` Release 包含当时绿色包/PDF；之后的全链彩排增强以 `main` 为准，下一版发布前不把它描述为已包含在旧 ZIP 中。
 
 ---
 

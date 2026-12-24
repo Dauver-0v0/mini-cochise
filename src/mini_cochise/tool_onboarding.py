@@ -328,11 +328,46 @@ def _node_entry(repo_dir: Path) -> str:
     return ""
 
 
+def _python_entry(repo_dir: Path) -> str:
+    """Return the root-level CLI script used by the lightweight Python adapter.
+
+    ``main.py`` keeps the historical convention.  Repositories that ship a
+    small set of standalone CLI scripts (for example one script per CVE) are
+    also supported when their root scripts expose a CLI (``argparse``,
+    ``sys.argv``, ``click`` or a ``__main__`` guard).  Selection is
+    deterministic: CLIs with an ``argparse``/``sys.argv`` parser are preferred,
+    then lexical order.  This keeps the adapter useful for small security tools
+    without guessing among library modules or test helpers.
+    """
+
+    main_py = repo_dir / "main.py"
+    if main_py.is_file():
+        return "main.py"
+    candidates: list[tuple[int, str]] = []
+    for path in sorted(repo_dir.glob("*.py")):
+        name = path.name
+        if name.startswith("_") or name in {"setup.py", "conftest.py"} or name.startswith("test_"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        is_cli = "__main__" in text or "argparse" in text or "sys.argv" in text or "click" in text
+        if not is_cli:
+            continue
+        score = 2 if ("argparse" in text or "sys.argv" in text or "click" in text) else 1
+        candidates.append((score, name))
+    if not candidates:
+        return ""
+    best_score = max(score for score, _ in candidates)
+    return sorted(name for score, name in candidates if score == best_score)[0]
+
+
 def _preflight_issue(repo_dir: Path, adapter: AdapterType) -> str:
     if adapter == "unknown":
         return "repository type is not recognized"
-    if adapter == "python_cli" and not (repo_dir / "main.py").is_file():
-        return "python_cli requires main.py"
+    if adapter == "python_cli" and not _python_entry(repo_dir):
+        return "python_cli requires a root-level CLI script (argparse/sys.argv/__main__)"
     if adapter == "node_cli" and not _node_entry(repo_dir):
         return "node_cli requires a package.json bin/main entry"
     if adapter == "http_api":
@@ -389,6 +424,7 @@ def detect_repo_type(repo_dir: Path) -> AdapterType:
         or "setup.py" in names
         or "requirements.txt" in names
         or "main.py" in names
+        or bool(_python_entry(repo_dir))
     ):
         return "python_cli"
     if _compose_prebuilt_image(repo_dir):
@@ -450,7 +486,7 @@ def _entrypoint_for(repo_dir: Path, repo: str, adapter: AdapterType) -> str:
                 pass
         return found
     if adapter == "python_cli":
-        return "python main.py"
+        return f"python {_python_entry(repo_dir) or 'main.py'}"
     if adapter == "http_api":
         spec = _http_api_spec(repo_dir)
         return f"GET /:{spec[0]}" if spec else "http"
@@ -1012,7 +1048,7 @@ def _compatibility_hint(item: dict[str, Any]) -> tuple[str, Compatibility, str]:
         "go": ("likely", "go_cli（初步估计，以接入预检为准）"),
         "python": (
             "unknown",
-            "python_cli（现有适配器要求仓库根目录 main.py，以接入预检为准）",
+            "python_cli（根目录 main.py 或可识别的 CLI 脚本，依赖将按 requirements.txt 构建，以接入预检为准）",
         ),
         "javascript": (
             "likely",
@@ -2372,15 +2408,60 @@ class GitHubToolService:
                 "image": image,
             }
         if manifest.adapter_type == "python_cli":
-            main_py = repo_dir / "main.py"
-            if not main_py.is_file():
+            entry = _python_entry(repo_dir)
+            if not entry:
                 return {
                     "ok": False,
-                    "error": "python_cli requires main.py for MVP healthcheck",
+                    "error": "python_cli requires a root-level CLI script (argparse/sys.argv/__main__)",
                 }
-            manifest.runtime_image = "python:3.12-alpine"
+            image = f"mini-cochise-tool-{slug}:{commit[:8]}"
+            # Always build a small dependency image.  Many single-file PoC
+            # scripts import ``requests`` without shipping a requirements.txt;
+            # the base image keeps that common client available.  Optional
+            # requirements.txt / pyproject.toml dependencies are installed in
+            # the same layer.
+            lines = [
+                "FROM python:3.12-alpine",
+                "WORKDIR /app",
+                "COPY . /app",
+            ]
+            if (repo_dir / "requirements.txt").is_file():
+                lines.append(
+                    "RUN pip install --no-cache-dir requests -r requirements.txt"
+                )
+            elif (repo_dir / "pyproject.toml").is_file():
+                lines.append("RUN pip install --no-cache-dir . requests")
+            else:
+                lines.append("RUN pip install --no-cache-dir requests")
+            dockerfile = out_dir / "Dockerfile.python"
+            dockerfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            result = self._run_container(
+                [
+                    "docker",
+                    "build",
+                    "--tag",
+                    image,
+                    "-f",
+                    str(dockerfile),
+                    str(repo_dir),
+                ],
+                timeout=600,
+                job=job,
+            )
+            if result["returncode"] != 0:
+                return {
+                    "ok": False,
+                    "error": "python plugin image build failed: "
+                    + _tail(result["output"]),
+                }
+            manifest.runtime_image = image
             manifest.artifact_path = self._relative(repo_dir)
-            return {"ok": True, "kind": "python", "repo_dir": repo_dir}
+            return {
+                "ok": True,
+                "kind": "python",
+                "repo_dir": repo_dir,
+                "image": manifest.runtime_image,
+            }
         if manifest.adapter_type == "node_cli":
             dockerfile_text = _dockerfile_for_node(repo_dir)
             if dockerfile_text is None:
@@ -2456,6 +2537,15 @@ class GitHubToolService:
                 "--help",
             ]
         else:
+            python_image = build.get("image") or manifest.runtime_image or "python:3.12-alpine"
+            entry = manifest.entrypoint.strip()
+            if entry.startswith("python "):
+                entry = entry[len("python ") :].strip()
+            if not entry or "/" in entry or "\\" in entry or entry in {".", ".."}:
+                return {
+                    "ok": False,
+                    "error": "python_cli entrypoint is invalid",
+                }
             command = [
                 "docker",
                 "run",
@@ -2464,10 +2554,10 @@ class GitHubToolService:
                 "none",
                 "-v",
                 f"{build['repo_dir']}:/src:ro",
-                "python:3.12-alpine",
+                python_image,
                 "sh",
                 "-c",
-                "cd /src && python main.py --help",
+                f'cd /src && python "{entry}" --help',
             ]
         result = self._run_container(command, timeout=45, job=job)
         output = _tail(result["output"])
