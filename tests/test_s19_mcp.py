@@ -148,6 +148,7 @@ def _wait_terminal(client, session_id, timeout=12.0):
 def _create_fake(client, script, tmp_path, **overrides):
     payload = {
         "name": "Fake MCP",
+        "runtime": "host",
         "command": sys.executable,
         "args": [str(script), "--dump", str(tmp_path / "env_dump.json")],
         "env": {"TEST_TOKEN": "tok-secret-1234", "FAKE_MCP_MARKER": "marker-value"},
@@ -181,19 +182,41 @@ def test_mcp_server_crud_probe_and_env_secrecy(tmp_path):
         assert set(created) == {
             "id",
             "name",
+            "transport",
+            "runtime",
             "command",
             "args",
             "env_keys",
+            "url",
+            "header_keys",
+            "image",
             "enabled",
             "timeout_s",
             "status",
             "last_error",
+            "protocol_version",
+            "server_info",
+            "connection",
             "tools",
             "created_at",
             "updated_at",
         }
         assert created["status"] == "ready", created
         assert created["last_error"] == ""
+        assert created["transport"] == "stdio"
+        assert created["runtime"] == "host"
+        assert created["url"] == ""
+        assert created["header_keys"] == []
+        assert created["image"] == ""
+        assert created["protocol_version"] == "2024-11-05"
+        assert created["server_info"] == {"name": "fake-mcp", "version": "1.0"}
+        assert set(created["connection"]) == {
+            "state",
+            "restarts",
+            "last_error",
+            "latency_ms",
+            "active_connections",
+        }
         assert created["env_keys"] == ["FAKE_MCP_MARKER", "TEST_TOKEN"]
         assert created["timeout_s"] == 10
         assert created["enabled"] is True
@@ -201,11 +224,24 @@ def test_mcp_server_crud_probe_and_env_secrecy(tmp_path):
         tool_names = {tool["name"] for tool in created["tools"]}
         assert {"echo", "env.get", "env_value", "fail", "rpc_error", "slow", "big", "structured"} <= tool_names
         for tool in created["tools"]:
-            assert set(tool) == {"name", "description", "input_schema"}
+            assert set(tool) == {
+                "name",
+                "full_name",
+                "description",
+                "input_schema",
+                "enabled",
+                "risk",
+                "approval",
+            }
             assert isinstance(tool["input_schema"], dict)
+            assert tool["full_name"].startswith(f"mcp__{sid}__")
+            assert tool["approval"] == "inherit"
         echo_tool = next(tool for tool in created["tools"] if tool["name"] == "echo")
         assert echo_tool["description"] == "Echo text back"
         assert echo_tool["input_schema"]["properties"]["text"]["type"] == "string"
+        assert echo_tool["enabled"] is True
+        assert echo_tool["risk"] == "read"
+        assert echo_tool["full_name"] == f"mcp__{sid}__echo"
 
         # Env values are never echoed back and never written to mcp_servers.json.
         assert secret not in json.dumps(created)
@@ -246,6 +282,7 @@ def test_mcp_update_toggle_refresh_delete_failure_and_validation(tmp_path):
             "/api/mcp/servers",
             json={
                 "name": "Broken",
+                "runtime": "host",
                 "command": str(tmp_path / "no-such-mcp-command.exe"),
                 "env": {"TEST_TOKEN": secret},
                 "timeout_s": 5,
@@ -266,6 +303,7 @@ def test_mcp_update_toggle_refresh_delete_failure_and_validation(tmp_path):
             "/api/mcp/servers",
             json={
                 "name": "Crashy",
+                "runtime": "host",
                 "command": sys.executable,
                 "args": [str(script)],
                 "env": {"TEST_TOKEN": secret, "FAKE_MCP_BAD": "1"},
@@ -309,21 +347,21 @@ def test_mcp_update_toggle_refresh_delete_failure_and_validation(tmp_path):
         assert (
             client.post(
                 "/api/mcp/servers",
-                json={"name": "x", "command": "x", "timeout_s": 0},
+                json={"name": "x", "runtime": "host", "command": "x", "timeout_s": 0},
             ).status_code
             == 400
         )
         assert (
             client.post(
                 "/api/mcp/servers",
-                json={"name": "x", "command": "x", "env": {"BAD-KEY": "v"}},
+                json={"name": "x", "runtime": "host", "command": "x", "env": {"BAD-KEY": "v"}},
             ).status_code
             == 400
         )
         assert (
             client.post(
                 "/api/mcp/servers",
-                json={"name": "x", "command": "x", "args": [1, 2]},
+                json={"name": "x", "runtime": "host", "command": "x", "args": [1, 2]},
             ).status_code
             == 422
         )
@@ -509,7 +547,9 @@ def test_mcp_registry_call_args_redaction_truncation_errors_and_timeout(tmp_path
     manager.mcp_service.set_enabled(sid, False)
     disabled = registry.call(echo, {"text": "x"})
     assert disabled.ok is False
-    assert manager.mcp_service.resolve(echo) is None
+    disabled_spec = manager.mcp_service.resolve(echo)
+    assert disabled_spec is not None
+    assert disabled_spec["enabled"] is False
     assert echo not in registry.available_tools
     assert registry.external_capabilities() == []
 
@@ -702,7 +742,14 @@ def test_mcp_session_allowlist_planner_approval_and_api_tools(tmp_path, monkeypa
             manager.external_tool_service,
             mcp_service=manager.mcp_service,
         )
-        assert mixed.allowed_tools == ["read_file"]
+        assert mixed.allowed_tools == [
+            "read_file",
+            "search_github_plugins",
+            "request_plugin_install",
+            "pivot_open",
+            "pivot_close",
+            "pivot_status",
+        ]
         disabled_tools = client.get("/api/tools").json()
         assert disabled_tools["agent_tools"] == [
             "run_shell",
@@ -713,7 +760,19 @@ def test_mcp_session_allowlist_planner_approval_and_api_tools(tmp_path, monkeypa
         assert disabled_tools["groups"]["mcp"][0]["enabled"] is False
         client.post(f"/api/mcp/servers/{sid}/toggle", json={"enabled": True})
 
-        # Session C (sandbox): MCP tool forces an approval request.
+        # Session C (sandbox): force approval for echo explicitly. Echo is a
+        # read-risk/inherit tool by default, which sandbox auto-allows; setting
+        # approval=always keeps the sandbox approval path covered here.
+        policy = client.put(
+            f"/api/mcp/servers/{sid}/tools/echo",
+            json={"approval": "always"},
+        )
+        assert policy.status_code == 200, policy.text
+        echo_policy = next(
+            tool for tool in policy.json()["tools"] if tool["name"] == "echo"
+        )
+        assert echo_policy["approval"] == "always"
+        assert echo_policy["risk"] == "read"
         plans[:] = [
             {
                 "goal": "call mcp echo",

@@ -1,4 +1,4 @@
-# Mini Cochise 0.6.2
+# Mini Cochise 0.6.4
 
 可在本机真实执行的红队 Agent 工作台：项目/历史项目工作区、资产气泡图、
 聊天式 Agent 对话、多厂商模型设置、确定性 recon、工具审批/RoE、报告与人工复核、
@@ -6,10 +6,16 @@
 三专家智能体团队协作、数据目录设置与工具启停/删除；0.6.1 完成审计修复：
 会话级权限模式（仅问答 / 沙箱 / 完全权限）、工具白名单硬校验、recon 审批门、
 角色中文化与工具四分类、数据目录校验与待重启展示、审批默认修复等；
-0.6.2 落地全部后续项：项目级数据目录与迁移、会话/项目删除、项目累计预算、
-每会话 workspace 与容器级 egress 硬隔离、MCP stdio 接入、技能库、工具接入进度持久化。
+0.6.2 落地：项目级数据目录与迁移、会话/项目删除、项目累计预算、每会话 workspace 与
+容器级 egress 硬隔离、MCP stdio 接入、技能库、工具接入进度持久化。
+0.6.3 加固 MCP 执行层：stdio 默认容器化、持久连接与崩溃恢复、按工具风险/审批策略、
+JSON Schema 校验、大输出 artifact 与调用审计、mcpServers JSON 导入/模板/日志，并新增
+Streamable HTTP 传输（JSON/SSE、session id、协议协商、会话 scope 预检）。
+工作台同时提供人工签发的「控制终端」（仅实时 + 完全权限会话）：支持攻击机与多台已登记受控主机选择、气泡图主机节点直达、仿 Shell 交互、快捷剧本、**Tab 快捷指令补全**（9 个别名 / 循环切换 / 系统命令前缀兜底），以及类似蚁剑/哥斯拉的远程文件管理（浏览、上传、下载、编辑、重命名、删除）。Shell 以 `operator → run_shell` 事件写入时间线、关系图与报告；文件管理操作以 `control_file_*` 审计事件写入统一时间线，只记录主机、路径、大小、编码/截断与结果，不写入文件内容或上传载荷。报告页新增**攻击链**与**逐条人工复现步骤**（仅基于成功且有证据的事件，自动脱敏），每个章节可单独收起/展开或一键全部收起/展开；正文与发现列表中的 `#E7` 等证据编号可点击打开**证据回放**弹窗，查看参数、结果、Token/耗时并逐条前后翻看。**0.6.3 插件增强**：插件页新增「按需求找插件」，把中文/英文自然语言需求转为 GitHub 检索词并返回项目名、原地址、简介、Stars、许可证、初步兼容提示与匹配理由；用户确认后先创建待批准请求，批准才复用现有隔离构建流水线。自定义项目的 Agent 还自动获得 `search_github_plugins`（只读搜索）与 `request_plugin_install`（只为当前会话近期真实候选创建 pending 请求，审批前不安装/不启用）；未批准请求在插件页「待批准的接入请求」中处理。演示前可运行 `powershell -ExecutionPolicy Bypass -File scripts\demo-ready.ps1 -SessionId <会话ID>` 一键检查/拉起 Docker、攻击机、靶机容器、Web 后端与 live 配置。会话详情见 `docs/0.6.3-user-manual.md` 第 5.7、8.2、10 节；新电脑部署与 VMware 横移实验指南见 `docs/new-machine-deployment.md`、`docs/lateral-movement-vm-lab.md`。
 
-## 0.6.2 快速开始
+**B 类网络层横移（实验能力，2026-12-24）**：自定义实时会话在原有工具外自动追加 `pivot_open`、`pivot_close`、`pivot_status`，通过 scope 限定的 egress HTTP CONNECT 建立到授权 SSH 跳板的 OpenSSH 动态 SOCKS5（仅监听 per-session attacker 容器回环）；`http_request(pivot_id=...)` 可经该隧道访问 scope 内的内网 HTTP 服务，`run_shell` 可用 `curl --socks5-hostname 127.0.0.1:<port>`，`nmap` 需清空 HTTP(S)_PROXY 后经 `proxychains4 -f <返回的配置> nmap -sT -Pn -n ...`。attacker 镜像新增 ssh/sshpass/socat/proxychains-ng；正式 P01–P12 四件套白名单未改。真实 VMware 双网卡跳板实验证据见 `docs/bclass-live-pivot-20261224.md`；当前限制：仅密码/无口令公钥 SSH、仅 IPv4、关闭后可能有僵尸 sshpass 记录直到容器销毁、不提供任意通用 VPN/多跳自动路由。P08/P09 的新 live 复测均未通过 verifier，详见[实验报告](docs/p08-p09-live-report.md)。
+
+## 0.6.3 快速开始
 
 ```powershell
 Set-Location "F:\homework\大语言模型\mini-cochise"
@@ -28,12 +34,19 @@ powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
 4. 中间气泡图查看资产并直接在气泡上下命令；右侧聊天窗口给 Agent 发指令、
    审批工具调用；会话菜单可置顶/重命名/分叉/复制会话 ID/其他应用打开/归档；
    顶部 **报告** 查看/下载报告并做人工复核。
-5. 0.6.2 新增：**工具与扩展** 中管理 MCP 服务器（stdio 真实接入）与技能；
-   **新建会话** 可勾选技能与插件/MCP 工具；**设置 → 数据目录** 可扫描并迁移旧布局
-   到项目级目录；会话菜单新增删除；项目设置可设 Token / 费用累计上限。
+5. 0.6.3：**工具与扩展 → MCP 服务器** 支持 stdio/HTTP 新增与编辑、粘贴
+   `mcpServers` JSON 导入、模板、测试连接、连接状态/stderr 日志、工具
+   `enabled/risk/approval` 策略编辑；stdio MCP 默认在会话容器内运行，
+   `runtime=host` 仅显式调试；HTTP MCP 会话调用受任务 scope 限制。
+   0.6.2 已有：技能管理、新建会话勾选技能/附加工具、数据目录迁移、会话/项目删除、
+   项目 Token/费用累计上限。
 
 调研与设计：[docs/research-0.5.0-benchmark.md](docs/research-0.5.0-benchmark.md)；
-前后端契约：[docs/0.6.2-api-contract.md](docs/0.6.2-api-contract.md)；
+前后端契约：[docs/0.6.3-api-contract.md](docs/0.6.3-api-contract.md)；
+实现契约：[docs/0.6.3-implementation-plan.md](docs/0.6.3-implementation-plan.md)；
+完整使用说明书：[docs/0.6.3-user-manual.md](docs/0.6.3-user-manual.md)；
+课程 Pre / 报告指南：[docs/course/README.md](docs/course/README.md)；
+0.6.3 审计与优化总结：[docs/audit-0.6.3.md](docs/audit-0.6.3.md)；
 发布说明：[docs/release/README.md](docs/release/README.md)。
 
 数据默认落在 `logs/`；0.6.2 起项目、会话、日志与报告按 `logs/projects/<project_id>/`
@@ -43,17 +56,20 @@ powershell -ExecutionPolicy Bypass -File scripts\start-agent.ps1 -SkipBuild
 由 `start-agent.ps1` 自动设置并构建 `mini-cochise-egress-proxy:local` 镜像）。
 发布包不包含 VM 靶场；目标在页面中指定，只对授权目标使用。
 
-## 课程项目基线
+## 课程演示与历史基线
 
-轻量、可观察的规划—执行 Agent 课程项目（方向 B）。以下 S13 说明保留为
-0.4 之前的正式 P01–P12 任务与 VM 靶场参考。
+本项目可作为课程方向 b（使用 AI 工具搭建 Agent 系统并有可运行现场 demo）的完整案例。
+当前 0.6.3 的推荐演示路径见 [docs/course/README.md](docs/course/README.md)：
+使用本地 Acme 静态靶标（`scripts/demo-target.ps1`，目标填 `http://host.docker.internal:9999/`）
+即可现场演示，**不依赖 VMware**。以下 S13、P01–P12 与 VM 靶场说明保留为 0.4 之前的历史实验参考；
+只做 0.6.3 课程演示与报告时，以课程指南和 [docs/0.6.3-user-manual.md](docs/0.6.3-user-manual.md) 为准。
 
 ## 环境要求
 
 - Python >= 3.11
 - `uv`
 - Docker Desktop（运行宿主 attacker 容器）
-- VMware Workstation（运行目标 VM，Ubuntu 22.04/24.04）
+- VMware Workstation（**可选**，仅复现 0.4 之前 P01–P12 VM 靶场时使用；0.6.3 课程演示用本地 Acme 靶标）
 
 ## 快速开始
 

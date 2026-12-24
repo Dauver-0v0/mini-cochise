@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import os
 import shutil
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -46,7 +47,7 @@ from .reporting import (
 from .run_config import RunConfig, RunConfigError
 from .session_store import SessionStore
 from .settings_store import SettingsStore
-from . import storage_paths
+from . import control_center, storage_paths
 from .storage import read_json, redact_text, redact_value, utc_now_iso
 from .tasks import TASKS_DIR, ManifestError, load_task
 from .team import run_team_consultation
@@ -163,6 +164,23 @@ def _clean_permission_mode(value: Any) -> PermissionMode:
     return value.strip().lower()  # type: ignore[return-value]
 
 
+def _clean_scope(value: Any) -> list[str]:
+    """Normalize a policy scope list: strip, drop blanks and de-duplicate."""
+
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("scope must be a list of strings")
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("scope entries must be strings")
+        text = item.strip()
+        if text and text not in cleaned:
+            cleaned.append(text)
+    return cleaned
+
+
 def _clean_bool(name: str, value: Any) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be a boolean")
@@ -204,6 +222,7 @@ class SessionState:
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
+    console_lock: threading.Lock = field(default_factory=threading.Lock)
     custom: bool = False
     task_manifest: TaskManifest | None = None
     max_steps: int | None = None
@@ -245,6 +264,9 @@ class SessionState:
     permission_mode: PermissionMode = "sandbox"
     pending_run_end_event: Event | None = None
     skills: list[str] = field(default_factory=list)
+    # Live runtime references (never serialized into snapshots / session meta).
+    active_tools: Any = None
+    active_mcp_context: Any = None
 
 
 class SessionManager:
@@ -413,7 +435,12 @@ class SessionManager:
             summary=str(meta.get("summary") or ""),
             error=str(meta.get("error") or ""),
             steps_used=int(meta.get("steps_used") or 0),
-            tool_calls=int(meta.get("tool_calls") or 0),
+            # Console/operator commands add tool_call events after run_end;
+            # keep the counter consistent with the persisted event stream.
+            tool_calls=max(
+                int(meta.get("tool_calls") or 0),
+                sum(1 for event in events if event.event == "tool_call"),
+            ),
             prompt_tokens=int(meta.get("prompt_tokens") or 0),
             completion_tokens=int(meta.get("completion_tokens") or 0),
             total_tokens=int(meta.get("total_tokens") or 0),
@@ -462,6 +489,7 @@ class SessionManager:
             log_file,
             session_id,
             task_id,
+            on_event=lambda event, st=state: self._on_event(st, event),
             start_counter=max((_event_number(event.id) for event in events), default=0),
             initial_events=list(events),
         )
@@ -846,18 +874,27 @@ class SessionManager:
 
     def snapshot(self, state: SessionState, *, include_events: bool = True) -> dict[str, Any]:
         with state.lock:
+            target = (
+                state.task_manifest.target.base_url
+                if state.task_manifest is not None
+                and state.task_manifest.target is not None
+                else None
+            )
+            if target is None and not state.custom and state.permission_mode != "qa":
+                # Formal task manifests list the entry URL in scope; derive the
+                # target without a disk read inside the state lock (finalization
+                # snapshots run on the hot path and must stay fast).
+                for entry in state.scope:
+                    if entry.startswith(("http://", "https://")):
+                        target = entry.rstrip("/")
+                        break
             payload: dict[str, Any] = {
                 "id": state.id,
                 "task_id": state.task_id,
                 "task_title": state.task_title,
                 "mode": state.mode,
                 "custom": state.custom,
-                "target": (
-                    state.task_manifest.target.base_url
-                    if state.task_manifest is not None
-                    and state.task_manifest.target is not None
-                    else None
-                ),
+                "target": target,
                 "status": state.status,
                 "created_at": _iso(state.created_at),
                 "started_at": _iso(state.started_at),
@@ -892,6 +929,7 @@ class SessionManager:
                 "team_enabled": state.team_enabled,
                 "reasoning_effort": state.reasoning_effort,
                 "permission_mode": state.permission_mode,
+                "roe": dict(state.roe),
                 "skills": list(state.skills),
                 "report_available": state.report_available,
                 "follow_up_session_id": state.follow_up_session_id,
@@ -949,57 +987,81 @@ class SessionManager:
         state = self.get(session_id)
         if state.permission_mode == "qa":
             raise ValueError("qa sessions are read-only and cannot be retried")
-        project = (
-            self.projects.get_optional(state.project_id)
-            if state.project_id
-            else None
-        )
-        request_meta = dict(state.request_meta or {})
-        request_meta["project_id"] = project.get("id") if project else None
-        request_meta["project_name"] = (
-            state.project_name or (project.get("name") if project else None)
-        )
-        if state.custom and state.task_manifest is not None:
-            inherited_messages = (
+        with state.lock:
+            project_id = state.project_id
+            project_name = state.project_name
+            request_meta = dict(state.request_meta or {})
+            custom = bool(state.custom)
+            manifest = state.task_manifest
+            mode = state.mode
+            max_steps = state.max_steps
+            messages = (
                 [dict(item) for item in state.messages] if state.messages else None
             )
+            roe = dict(state.roe or {})
+            recon_enabled = state.recon_enabled
+            instructions = state.instructions
+            title = state.title
+            team_enabled = state.team_enabled
+            reasoning_effort = state.reasoning_effort
+            permission_mode = state.permission_mode
+            skills = list(state.skills)
+            task_id = state.task_id
+        project = (
+            self.projects.get_optional(project_id)
+            if project_id
+            else None
+        )
+        request_meta["project_id"] = project.get("id") if project else None
+        request_meta["project_name"] = (
+            project_name or (project.get("name") if project else None)
+        )
+        if custom and manifest is not None:
             return self.create(
-                custom_task=state.task_manifest,
-                mode=state.mode,
-                max_steps=state.max_steps,
+                custom_task=manifest,
+                mode=mode,
+                max_steps=max_steps,
                 project=project,
-                project_name=state.project_name,
+                project_name=project_name,
                 request_meta=request_meta,
-                messages=inherited_messages,
-                roe=dict(state.roe or {}),
-                recon_enabled=state.recon_enabled,
-                instructions=state.instructions or None,
-                title=state.title,
-                team_enabled=state.team_enabled,
-                reasoning_effort=state.reasoning_effort,
-                permission_mode=state.permission_mode,
-                inherit_skills=list(state.skills),
+                messages=messages,
+                roe=roe,
+                recon_enabled=recon_enabled,
+                instructions=instructions or None,
+                title=title,
+                team_enabled=team_enabled,
+                reasoning_effort=reasoning_effort,
+                permission_mode=permission_mode,
+                inherit_skills=skills,
             )
         return self.create(
-            task_id=state.task_id,
-            mode=state.mode,
+            task_id=task_id,
+            mode=mode,
             project=project,
-            project_name=state.project_name,
+            project_name=project_name,
             request_meta=request_meta,
-            roe=dict(state.roe or {}),
-            title=state.title,
-            team_enabled=state.team_enabled,
-            reasoning_effort=state.reasoning_effort,
-            permission_mode=state.permission_mode,
-            inherit_skills=list(state.skills),
+            roe=roe,
+            title=title,
+            team_enabled=team_enabled,
+            reasoning_effort=reasoning_effort,
+            permission_mode=permission_mode,
+            inherit_skills=skills,
         )
 
     # ------------------------------------------------------------------ update / fork
     def update(self, session_id: str, changes: dict[str, Any]) -> SessionState:
-        """Patch mutable session metadata and propagate reasoning effort live."""
+        """Patch mutable session metadata and propagate policy changes live."""
 
         state = self.get(session_id)
-        allowed = {"title", "pinned", "archived", "team_enabled", "reasoning_effort"}
+        allowed = {
+            "title",
+            "pinned",
+            "archived",
+            "team_enabled",
+            "reasoning_effort",
+            "permission_mode",
+            "scope",
+        }
         unknown = sorted(set(changes) - allowed)
         if unknown:
             raise ValueError("unsupported session fields: " + ", ".join(unknown))
@@ -1018,21 +1080,556 @@ class SessionManager:
             parsed["reasoning_effort"] = _clean_reasoning_effort(
                 changes["reasoning_effort"]
             )
+        if "permission_mode" in changes and changes["permission_mode"] is not None:
+            parsed["permission_mode"] = _clean_permission_mode(
+                changes["permission_mode"]
+            )
+        if "scope" in changes and changes["scope"] is not None:
+            parsed["scope"] = _clean_scope(changes["scope"])
         if (
             state.permission_mode == "qa"
             and parsed.get("team_enabled") is True
         ):
             raise ValueError("team_enabled is not available for qa sessions")
+        pending_ids: list[str] = []
+        policy_changed = False
+        previous_permission_mode: PermissionMode = state.permission_mode
+        previous_scope: list[str] = []
         with state.lock:
+            previous_permission_mode = state.permission_mode
+            previous_scope = list(state.scope)
+            if "permission_mode" in parsed:
+                requested_mode = parsed["permission_mode"]
+                if requested_mode == "qa" and previous_permission_mode != "qa":
+                    raise ValueError(
+                        "qa is a read-only session type and cannot be enabled via update"
+                    )
+                if previous_permission_mode == "qa" and requested_mode != "qa":
+                    raise ValueError(
+                        "qa sessions are read-only; permission_mode cannot be changed"
+                    )
+                if requested_mode == previous_permission_mode:
+                    parsed.pop("permission_mode")
+            if "scope" in parsed and parsed["scope"] == previous_scope:
+                parsed.pop("scope")
             for key, value in parsed.items():
                 setattr(state, key, value)
             state.updated_at = _utc_now()
             llm_client = state.llm_client
             effort = state.reasoning_effort
+            new_permission_mode = state.permission_mode
+            new_scope = list(state.scope)
+            policy_changed = (
+                new_permission_mode != previous_permission_mode
+                or new_scope != previous_scope
+            )
+            request_meta = dict(state.request_meta or {})
+            if "permission_mode" in parsed:
+                request_meta["permission_mode"] = new_permission_mode
+            if "scope" in parsed:
+                request_meta["scope"] = list(new_scope)
+                self._apply_active_scope(state, new_scope)
+            if request_meta != (state.request_meta or {}):
+                state.request_meta = request_meta
+            if (
+                previous_permission_mode != new_permission_mode
+                and new_permission_mode == "full"
+                and state.status in ACTIVE_STATUSES
+            ):
+                pending_ids = [
+                    str(item.get("id"))
+                    for item in state.approvals
+                    if isinstance(item, dict)
+                    and item.get("status") == "pending"
+                    and item.get("id")
+                ]
         if llm_client is not None:
             llm_client.reasoning_effort = effort
+        if policy_changed:
+            self._emit(
+                state,
+                "session_policy_updated",
+                agent="system",
+                result_summary=json.dumps(
+                    {
+                        "previous_permission_mode": previous_permission_mode,
+                        "permission_mode": new_permission_mode,
+                        "previous_scope": previous_scope,
+                        "scope": new_scope,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        # Never call decide_approval while holding state.lock: it emits and
+        # persists on its own, and its approval_decision events must stay
+        # ordered after the policy-updated event.
+        for approval_id in pending_ids:
+            try:
+                self.decide_approval(
+                    state, approval_id, "allow", "permission switched to full"
+                )
+            except Exception:
+                pass
         self._persist_session(state)
         return state
+
+    # ------------------------------------------------------------------ exploit console
+    def _console_tools(self, state: SessionState) -> Any:
+        """Build the tool surface used by operator-issued console commands.
+
+        The console is a human-in-the-loop terminal, separate from the model's
+        planner/executor loop. Commands still pass through ToolRegistry (scope
+        guard, disabled-tool check, output limits) in the hardened attacker
+        container with the session's workspace.
+        """
+
+        if self.tools_factory is not None:
+            task = state.task_manifest or load_task(state.task_id, self.tasks_dir)
+            return self.tools_factory(task)
+        if not is_safe_id(state.id):
+            raise ValueError("invalid session id for console workspace")
+        workspace_dir = Path(ATTACKER_WORKSPACE) / "sessions" / state.id
+        workspace_dir.mkdir(parents=True, exist_ok=True)
+        container_workspace = f"/workspace/sessions/{state.id}"
+        with state.lock:
+            scope = list(state.scope)
+        from .mcp_service import McpContext
+
+        mcp_context = McpContext(
+            session_id=state.id,
+            container=DEFAULT_ATTACKER_CONTAINER,
+            workspace=container_workspace,
+            scope=tuple(scope),
+            artifact_dir=Path(state.log_file).parent / "console-mcp",
+        )
+        return ToolRegistry(
+            attacker_container=DEFAULT_ATTACKER_CONTAINER,
+            workspace_dir=workspace_dir,
+            container_workspace=container_workspace,
+            scope=scope,
+            task=None,
+            tasks_dir=self.tasks_dir,
+            external_service=self.external_tool_service,
+            disabled_builtin_tools=self.settings_store.disabled_builtin_tools(),
+            mcp_service=self.mcp_service,
+            mcp_context=mcp_context,
+            stop_event=threading.Event(),
+        )
+
+    def console_exec(
+        self,
+        session_id: str,
+        command: str,
+        timeout_s: float = 30.0,
+        host_id: str = "attacker",
+    ) -> dict[str, Any]:
+        """Run an operator-issued shell command on the selected control host.
+
+        ``attacker`` uses the hardened container through ToolRegistry; remote
+        hosts use their registered HTTP shell gateway (see control_center).
+        Every command is recorded as operator tool_call/tool_result evidence.
+        """
+
+        state = self.get(session_id)
+        control_center.ensure_allowed(state)
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command must not be empty")
+        if len(command) > control_center.MAX_COMMAND_CHARS:
+            raise ValueError(
+                f"command must be at most {control_center.MAX_COMMAND_CHARS} characters"
+            )
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(float(timeout_s))
+            or timeout_s <= 0
+        ):
+            raise ValueError("timeout_s must be a positive number")
+        effective_timeout = max(1.0, min(float(timeout_s), control_center.MAX_TIMEOUT_S))
+        try:
+            host = control_center.get_host(state, host_id)
+        except KeyError as exc:
+            raise ValueError(f"unknown control host: {host_id}") from exc
+        with state.console_lock:
+            secrets = tuple(self.settings_store.secret_values())
+            safe_command = redact_text(command, secrets)
+            args_summary = redact_text(
+                json.dumps(
+                    {
+                        "host": host.get("name"),
+                        "host_id": host.get("id"),
+                        "transport": host.get("transport"),
+                        "command": safe_command,
+                    },
+                    ensure_ascii=False,
+                ),
+                secrets,
+            )[:1800]
+            call_event = self._emit(
+                state,
+                "tool_call",
+                agent="operator",
+                tool="run_shell",
+                args_summary=args_summary,
+            )
+            raw_result = control_center.run_host_command(
+                self, state, host, command, effective_timeout
+            )
+            duration_ms = int(raw_result.get("duration_ms") or 0)
+            stdout = redact_text(str(raw_result.get("stdout") or ""), secrets)
+            stderr = redact_text(str(raw_result.get("stderr") or ""), secrets)
+            exit_code = raw_result.get("exit_code")
+            if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+                exit_code = None
+            truncated = bool(raw_result.get("truncated"))
+            error = (
+                redact_text(str(raw_result.get("error")), secrets)
+                if raw_result.get("error")
+                else None
+            )
+            ok = bool(raw_result.get("ok"))
+            payload: dict[str, Any] = {
+                "ok": ok,
+                "exit_code": exit_code,
+                "stdout": stdout[:2000],
+                "stderr": stderr[:1200],
+                "truncated": truncated,
+            }
+            if not ok:
+                payload["error"] = error or "command failed"
+                result_summary = (
+                    f"error: {error or 'command failed'} | "
+                    + json.dumps(payload, ensure_ascii=False)
+                )[:1800]
+            else:
+                result_summary = json.dumps(payload, ensure_ascii=False)[:1800]
+            result_summary = redact_text(result_summary, secrets)
+            result_event = self._emit(
+                state,
+                "tool_result",
+                agent="operator",
+                tool="run_shell",
+                result_summary=result_summary,
+            )
+            with state.lock:
+                state.updated_at = _utc_now()
+                tool_calls = state.tool_calls
+            self._persist_session(state)
+            events = [
+                event.model_dump(mode="json")
+                for event in (call_event, result_event)
+                if event is not None
+            ]
+            return {
+                "ok": ok,
+                "tool": "run_shell",
+                "command": safe_command[:1500],
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "truncated": truncated,
+                "error": error,
+                "duration_ms": duration_ms,
+                "permission_mode": state.permission_mode,
+                "transport": host.get("transport"),
+                "host": control_center._public(host),
+                "event_ids": {
+                    "call": call_event.id if call_event is not None else None,
+                    "result": result_event.id if result_event is not None else None,
+                },
+                "events": events,
+                "tool_calls": tool_calls,
+            }
+
+    # ------------------------------------------------------------------ control terminals
+    def control_list_hosts(self, session_id: str) -> dict[str, Any]:
+        state = self.get(session_id)
+        control_center.ensure_allowed(state)
+        return {"hosts": control_center.list_hosts(state)}
+
+    def control_register_host(
+        self, session_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        state = self.get(session_id)
+        host = control_center.register_host(state, payload)
+        return {"host": host, "hosts": control_center.list_hosts(state)}
+
+    def control_delete_host(self, session_id: str, host_id: str) -> dict[str, Any]:
+        state = self.get(session_id)
+        control_center.ensure_allowed(state)
+        try:
+            result = control_center.delete_host(state, host_id)
+        except KeyError as exc:
+            raise ValueError(f"unknown control host: {host_id}") from exc
+        return result
+
+    def _control_host(
+        self, session_id: str, host_id: str
+    ) -> tuple[SessionState, dict[str, Any]]:
+        state = self.get(session_id)
+        control_center.ensure_allowed(state)
+        try:
+            host = control_center.get_host(state, host_id)
+        except KeyError as exc:
+            raise ValueError(f"unknown control host: {host_id}") from exc
+        return state, host
+
+    def _control_file_action(
+        self,
+        state: SessionState,
+        host: dict[str, Any],
+        *,
+        tool: str,
+        args_payload: dict[str, Any],
+        action: Callable[[], dict[str, Any]],
+        result_summary: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run one file-manager action and record an operator audit pair.
+
+        File contents and upload payloads stay out of the event log; only
+        metadata (host, path, size, encoding/truncation, outcome) is recorded.
+        """
+
+        with state.console_lock:
+            secrets = tuple(self.settings_store.secret_values())
+            host_meta = {
+                "host": host.get("name"),
+                "host_id": host.get("id"),
+                "transport": host.get("transport"),
+            }
+            call_args = {**host_meta, **args_payload}
+            args_text = redact_text(json.dumps(call_args, ensure_ascii=False), secrets)[:1800]
+            call_event = self._emit(
+                state,
+                "tool_call",
+                agent="operator",
+                tool=tool,
+                args_summary=args_text,
+            )
+            try:
+                result = action()
+            except Exception as exc:
+                failure = {
+                    **host_meta,
+                    "ok": False,
+                    "error": redact_text(str(exc), secrets)[:800],
+                }
+                self._emit(
+                    state,
+                    "tool_result",
+                    agent="operator",
+                    tool=tool,
+                    result_summary=redact_text(
+                        json.dumps(failure, ensure_ascii=False), secrets
+                    )[:1800],
+                )
+                with state.lock:
+                    state.updated_at = _utc_now()
+                self._persist_session(state)
+                raise
+            summary = {**host_meta, "ok": True, **result_summary(result)}
+            result_event = self._emit(
+                state,
+                "tool_result",
+                agent="operator",
+                tool=tool,
+                result_summary=redact_text(
+                    json.dumps(summary, ensure_ascii=False), secrets
+                )[:1800],
+            )
+            with state.lock:
+                state.updated_at = _utc_now()
+            self._persist_session(state)
+            enriched = dict(result)
+            enriched["event_ids"] = {
+                "call": call_event.id if call_event is not None else None,
+                "result": result_event.id if result_event is not None else None,
+            }
+            return enriched
+
+    def control_list_files(
+        self, session_id: str, host_id: str, path: str | None = None
+    ) -> dict[str, Any]:
+        state, host = self._control_host(session_id, host_id)
+        return self._control_file_action(
+            state,
+            host,
+            tool="control_file_list",
+            args_payload={"operation": "list", "path": path},
+            action=lambda: control_center.list_files(state, host, path),
+            result_summary=lambda r: {
+                "operation": "list",
+                "path": r.get("path"),
+                "entries": len(r.get("entries") or []),
+                "truncated": bool(r.get("truncated")),
+            },
+        )
+
+    def control_read_file(
+        self,
+        session_id: str,
+        host_id: str,
+        path: str | None,
+        *,
+        max_bytes: int = 512 * 1024,
+    ) -> dict[str, Any]:
+        state, host = self._control_host(session_id, host_id)
+        return self._control_file_action(
+            state,
+            host,
+            tool="control_file_read",
+            args_payload={"operation": "read", "path": path, "max_bytes": max_bytes},
+            action=lambda: control_center.read_file(
+                state, host, path, max_bytes=max_bytes
+            ),
+            result_summary=lambda r: {
+                "operation": "read",
+                "path": r.get("path"),
+                "size": r.get("size"),
+                "read_bytes": r.get("read_bytes"),
+                "encoding": r.get("encoding"),
+                "truncated": bool(r.get("truncated")),
+            },
+        )
+
+    def control_write_file(
+        self, session_id: str, host_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        state, host = self._control_host(session_id, host_id)
+        raw_base64 = payload.get("content_base64")
+        return self._control_file_action(
+            state,
+            host,
+            tool="control_file_upload",
+            args_payload={
+                "operation": "write",
+                "path": payload.get("path"),
+                "overwrite": bool(payload.get("overwrite", True)),
+                "encoding": "base64",
+                "payload_chars": len(raw_base64) if isinstance(raw_base64, str) else 0,
+            },
+            action=lambda: control_center.write_file(
+                state,
+                host,
+                payload.get("path"),
+                raw_base64,
+                overwrite=bool(payload.get("overwrite", True)),
+            ),
+            result_summary=lambda r: {
+                "operation": "write",
+                "path": r.get("path"),
+                "size": r.get("size"),
+                "written": r.get("written"),
+            },
+        )
+
+    def control_make_dir(
+        self, session_id: str, host_id: str, path: str | None
+    ) -> dict[str, Any]:
+        state, host = self._control_host(session_id, host_id)
+        return self._control_file_action(
+            state,
+            host,
+            tool="control_file_mkdir",
+            args_payload={"operation": "mkdir", "path": path},
+            action=lambda: control_center.make_dir(state, host, path),
+            result_summary=lambda r: {
+                "operation": "mkdir",
+                "path": r.get("path"),
+            },
+        )
+
+    def control_delete_file(
+        self, session_id: str, host_id: str, path: str | None
+    ) -> dict[str, Any]:
+        state, host = self._control_host(session_id, host_id)
+        return self._control_file_action(
+            state,
+            host,
+            tool="control_file_delete",
+            args_payload={"operation": "delete", "path": path},
+            action=lambda: control_center.delete_file(state, host, path),
+            result_summary=lambda r: {
+                "operation": "delete",
+                "path": r.get("path"),
+                "deleted": bool(r.get("deleted")),
+            },
+        )
+
+    def control_rename_file(
+        self,
+        session_id: str,
+        host_id: str,
+        path: str | None,
+        new_path: str | None,
+    ) -> dict[str, Any]:
+        state, host = self._control_host(session_id, host_id)
+        return self._control_file_action(
+            state,
+            host,
+            tool="control_file_rename",
+            args_payload={"operation": "rename", "path": path, "new_path": new_path},
+            action=lambda: control_center.rename_file(state, host, path, new_path),
+            result_summary=lambda r: {
+                "operation": "rename",
+                "path": r.get("path"),
+                "new_path": r.get("new_path"),
+                "renamed": bool(r.get("renamed")),
+            },
+        )
+
+    @staticmethod
+    def _context_with_scope(context: Any, scope: list[str]) -> Any:
+        """Return a copy of an MCP context bound to ``scope`` when possible."""
+
+        if context is None:
+            return None
+        scope_tuple = tuple(scope)
+        if is_dataclass(context) and not isinstance(context, type):
+            try:
+                return replace(context, scope=scope_tuple)
+            except Exception:
+                pass
+        try:
+            setattr(context, "scope", scope_tuple)
+        except Exception:
+            pass
+        return context
+
+    def _apply_active_scope(self, state: SessionState, scope: list[str]) -> None:
+        """Push a new scope into the live registry/MCP context (lock held)."""
+
+        tools = state.active_tools
+        if tools is not None:
+            try:
+                setattr(tools, "scope", list(scope))
+            except Exception:
+                pass
+        previous_ctx = state.active_mcp_context
+        tool_ctx = (
+            getattr(tools, "mcp_context", None) if tools is not None else None
+        )
+        ctx = tool_ctx if tool_ctx is not None else previous_ctx
+        updated_ctx = (
+            self._context_with_scope(ctx, scope) if ctx is not None else None
+        )
+        if (
+            tools is not None
+            and tool_ctx is not None
+            and updated_ctx is not None
+            and updated_ctx is not tool_ctx
+        ):
+            try:
+                setattr(tools, "mcp_context", updated_ctx)
+            except Exception:
+                updated_ctx = tool_ctx
+        if previous_ctx is not None:
+            if previous_ctx is ctx:
+                state.active_mcp_context = updated_ctx
+            else:
+                state.active_mcp_context = self._context_with_scope(
+                    previous_ctx, scope
+                )
 
     def fork(
         self, session_id: str, content: str, title: str | None = None
@@ -1162,7 +1759,7 @@ class SessionManager:
             parent_session_id=state.id,
             forked_from=state.id,
             messages=inherited_messages,
-            pending_operator=[{"content": text, "event_id": None}],
+            pending_operator=[{"content": text, "event_id": None, "seed": True}],
             roe=source_roe,
             project_memory=source_memory,
             recon_enabled=source_recon,
@@ -1201,7 +1798,13 @@ class SessionManager:
             if reason:
                 item["reason"] = reason
             waiter = state.approval_waiters.pop(approval_id, None)
-            state.approval_decisions[approval_id] = (decision == "allow", reason or "")
+            # Only the waiting approval callback consumes the decision tuple;
+            # without a waiter nobody will pop it, so avoid leaking entries.
+            if waiter is not None:
+                state.approval_decisions[approval_id] = (
+                    decision == "allow",
+                    reason or "",
+                )
             result = dict(item)
         self._emit(
             state,
@@ -1214,14 +1817,53 @@ class SessionManager:
                     "approval_id": approval_id,
                     "decision": decision,
                     "reason": reason or "",
+                    "tool": str(result.get("tool") or ""),
+                    "server_id": str(result.get("server_id") or ""),
+                    "server_name": str(result.get("server_name") or ""),
+                    "mcp_tool": str(result.get("mcp_tool") or ""),
+                    "risk": str(result.get("risk") or ""),
+                    "approval_policy": str(result.get("approval_policy") or ""),
+                    "transport": str(result.get("transport") or ""),
                 },
                 ensure_ascii=False,
-            )[:500],
+            )[:800],
         )
         if waiter is not None:
             waiter.set()
         self._persist_session(state)
         return result
+
+    def _mcp_approval_fields(
+        self, tool: str
+    ) -> tuple[bool, dict[str, Any] | None, dict[str, str]]:
+        """Resolve MCP governance metadata for an approval card / event.
+
+        Returns ``(is_mcp, spec, fields)``. ``spec`` stays ``None`` when the
+        service is missing, raises, or has no mapping; callers must treat that
+        case conservatively. Metadata fields default to empty strings for
+        built-in / external tools so every approval item has the same shape.
+        """
+
+        service = self.mcp_service
+        spec: dict[str, Any] | None = None
+        if service is not None:
+            try:
+                resolved = service.resolve(tool)
+            except Exception:
+                resolved = None
+            if isinstance(resolved, dict):
+                spec = dict(resolved)
+        is_mcp = str(tool).startswith("mcp__") or spec is not None
+        data = spec or {}
+        fields = {
+            "server_id": str(data.get("server_id") or data.get("server") or ""),
+            "server_name": str(data.get("server_name") or ""),
+            "mcp_tool": str(data.get("tool") or data.get("tool_name") or ""),
+            "risk": str(data.get("risk") or ""),
+            "approval_policy": str(data.get("approval") or ""),
+            "transport": str(data.get("transport") or ""),
+        }
+        return is_mcp, spec, fields
 
     def _make_confirmation_callback(
         self, state: SessionState
@@ -1235,16 +1877,31 @@ class SessionManager:
                     return (True, "")
                 roe = state.roe or {}
                 confirm_tools = roe.get("confirm_tools") or []
+                is_mcp, spec, mcp_fields = self._mcp_approval_fields(tool)
                 if mode == "sandbox":
-                    forced = (
-                        {"run_shell"}
-                        | self._enabled_external_tool_names()
-                        | self._enabled_mcp_tool_names()
-                    )
-                    if str(tool).startswith("mcp__"):
-                        forced.add(tool)
-                    if tool not in forced and tool not in confirm_tools:
-                        return (True, "")
+                    if is_mcp:
+                        # MCP tools follow per-tool governance
+                        # (approval=inherit|always|never, risk=read|active|exploit).
+                        if spec is None:
+                            # Unknown mapping or resolve failure: stay conservative.
+                            needs_approval = True
+                        else:
+                            approval_policy = mcp_fields["approval_policy"]
+                            risk = mcp_fields["risk"]
+                            if approval_policy == "never":
+                                needs_approval = False
+                            elif approval_policy == "always":
+                                needs_approval = True
+                            elif approval_policy == "inherit":
+                                needs_approval = risk != "read"
+                            else:
+                                needs_approval = True
+                        if not needs_approval:
+                            return (True, "")
+                    else:
+                        forced = {"run_shell"} | self._enabled_external_tool_names()
+                        if tool not in forced and tool not in confirm_tools:
+                            return (True, "")
                 else:
                     if not roe.get("require_confirmation") or tool not in confirm_tools:
                         return (True, "")
@@ -1257,6 +1914,7 @@ class SessionManager:
                     "args_summary": str(args_summary or "")[:400],
                     "ts": utc_now_iso(),
                     "status": "pending",
+                    **mcp_fields,
                 }
                 state.approvals.append(item)
                 waiter = threading.Event()
@@ -1268,8 +1926,13 @@ class SessionManager:
                 tool=tool,
                 args_summary=str(args_summary or "")[:400],
                 result_summary=json.dumps(
-                    {"approval_id": approval_id, "tool": tool}, ensure_ascii=False
-                )[:400],
+                    {
+                        "approval_id": approval_id,
+                        "tool": tool,
+                        **mcp_fields,
+                    },
+                    ensure_ascii=False,
+                )[:800],
             )
             self._persist_session(state)
             deadline = time.monotonic() + max(0.0, float(self.approval_timeout_s))
@@ -1289,7 +1952,7 @@ class SessionManager:
                         pass
                     break
             with state.lock:
-                allowed, reason = state.approval_decisions.get(
+                allowed, reason = state.approval_decisions.pop(
                     approval_id, (False, "no decision")
                 )
             return (bool(allowed), str(reason or ""))
@@ -1589,7 +2252,23 @@ class SessionManager:
     def _create_follow_up(
         self, state: SessionState, content: str, msg: dict[str, Any] | None = None
     ) -> SessionState:
-        inherited = [dict(item) for item in state.messages]
+        with state.lock:
+            inherited = [dict(item) for item in state.messages]
+            project_id = state.project_id
+            project_name = state.project_name
+            custom = bool(state.custom)
+            task_manifest = state.task_manifest
+            task_id = state.task_id
+            mode = state.mode
+            max_steps = state.max_steps
+            request_meta = dict(state.request_meta or {})
+            scope = list(state.scope)
+            roe = dict(state.roe or {})
+            recon_enabled = state.recon_enabled
+            team_enabled = state.team_enabled
+            reasoning_effort = state.reasoning_effort
+            permission_mode = state.permission_mode
+            skills = list(state.skills)
         if msg is not None and not any(item.get("id") == msg.get("id") for item in inherited):
             inherited.append(dict(msg))
         elif msg is None and not any(
@@ -1606,14 +2285,14 @@ class SessionManager:
                 }
             )
         project = (
-            self.projects.get_optional(state.project_id)
-            if state.project_id
+            self.projects.get_optional(project_id)
+            if project_id
             else None
         )
-        pname = state.project_name or (project.get("name") if project else None)
+        pname = project_name or (project.get("name") if project else None)
         custom_task: TaskManifest | None = None
-        if state.custom and state.task_manifest is not None:
-            custom_task = state.task_manifest.model_copy(
+        if custom and task_manifest is not None:
+            custom_task = task_manifest.model_copy(
                 update={
                     "id": f"C-{uuid.uuid4().hex[:8]}",
                     "title": content[:80],
@@ -1623,33 +2302,35 @@ class SessionManager:
             )
             new_task_id = custom_task.id
         else:
-            new_task_id = state.task_id
-        request_meta = dict(state.request_meta or {})
+            new_task_id = task_id
         request_meta["task_id"] = new_task_id
-        request_meta["project_id"] = state.project_id
+        request_meta["project_id"] = project_id
         request_meta["project_name"] = pname
-        request_meta["scope"] = list(state.scope)
+        request_meta["scope"] = scope
         request_meta["instructions"] = content
-        request_meta["mode"] = state.mode
-        request_meta["permission_mode"] = state.permission_mode
+        request_meta["mode"] = mode
+        request_meta["permission_mode"] = permission_mode
         new_state = self.create(
             task_id=new_task_id,
-            mode=state.mode,
+            mode=mode,
             custom_task=custom_task,
-            max_steps=state.max_steps,
+            max_steps=max_steps,
             project=project,
             project_name=pname,
             request_meta=request_meta,
             parent_session_id=state.id,
             messages=inherited,
-            pending_operator=[{"content": content, "event_id": None}],
-            roe=dict(state.roe or {}),
+            # The seed message is already being handled by the new follow-up
+            # session. Mark it so a failure before the runner drains the queue
+            # cannot re-spawn another follow-up and loop forever.
+            pending_operator=[{"content": content, "event_id": None, "seed": True}],
+            roe=roe,
             instructions=content,
-            recon_enabled=state.recon_enabled,
-            team_enabled=state.team_enabled,
-            reasoning_effort=state.reasoning_effort,
-            permission_mode=state.permission_mode,
-            inherit_skills=list(state.skills),
+            recon_enabled=recon_enabled,
+            team_enabled=team_enabled,
+            reasoning_effort=reasoning_effort,
+            permission_mode=permission_mode,
+            inherit_skills=skills,
         )
         with state.lock:
             state.follow_up_session_id = new_state.id
@@ -1662,6 +2343,10 @@ class SessionManager:
                 return None
             pending = list(state.pending_operator)
             state.pending_operator.clear()
+        # Inherited seed messages belong to the follow-up that just ran. Only
+        # messages queued by the operator while that run was active are
+        # orphans that deserve a fresh follow-up (e.g. after a late stop).
+        pending = [item for item in pending if not item.get("seed")]
         content = ""
         for item in reversed(pending):
             content = str(item.get("content") or "").strip()
@@ -1704,7 +2389,14 @@ class SessionManager:
             state.events.append(event)
             state.report_available = True
             if event.event == "run_start":
-                state.status = "running"
+                # A stop request that races with thread start must win; never
+                # overwrite "stopping" (or an already terminal status) here.
+                if state.status not in {"stopping", "completed", "failed", "stopped"}:
+                    state.status = "running"
+            elif event.event == "tool_call":
+                # Keep the counter incremental instead of rescanning every
+                # event on each emit (O(n^2) for long sessions).
+                state.tool_calls += 1
             if event.event == "run_end":
                 payload = _json_summary(event)
                 state.success = bool(payload.get("success", False))
@@ -1732,13 +2424,12 @@ class SessionManager:
                 state.completion_tokens = int(payload.get("completion_tokens") or 0)
                 state.cost = float(payload.get("cost") or 0.0)
                 state.duration_s = float(payload.get("duration_s") or 0.0)
-            state.tool_calls = sum(
-                1 for item in state.events if item.event == "tool_call"
-            )
             if deferred:
                 state.pending_run_end_event = event
-        if not deferred:
-            self._broadcast(state, event)
+            else:
+                # Broadcast while holding the lock so concurrent emitters
+                # (e.g. team members) deliver events in state.events order.
+                self._broadcast(state, event)
         self._persist_session(state)
 
     def _run(self, state: SessionState) -> None:
@@ -1838,9 +2529,12 @@ class SessionManager:
         use_runtime = self.runtime_enabled and self.tools_factory is None
         runtime: Any = None
         runtime_handle: Any = None
+        tools: Any = None
+        mcp_context: Any = None
         try:
             if self.tools_factory is not None:
                 tools = self.tools_factory(task)
+                mcp_context = getattr(tools, "mcp_context", None)
             else:
                 if not is_safe_id(state.id):
                     raise RuntimeError("invalid session id for per-session workspace")
@@ -1862,6 +2556,17 @@ class SessionManager:
                     workspace_dir.mkdir(parents=True, exist_ok=True)
                     attacker_container = DEFAULT_ATTACKER_CONTAINER
                     container_workspace = f"/workspace/sessions/{state.id}"
+                from .mcp_service import McpContext
+
+                mcp_context = McpContext(
+                    session_id=state.id,
+                    container=attacker_container,
+                    workspace=container_workspace,
+                    scope=tuple(
+                        task.scope + (task.target.scope if task.target else [])
+                    ),
+                    artifact_dir=Path(state.log_file).parent / "mcp",
+                )
                 tools = ToolRegistry.for_task(
                     task,
                     attacker_container=attacker_container,
@@ -1871,8 +2576,16 @@ class SessionManager:
                     external_service=self.external_tool_service,
                     disabled_builtin_tools=self.settings_store.disabled_builtin_tools(),
                     mcp_service=self.mcp_service,
+                    mcp_context=mcp_context,
                     stop_event=state.stop_event,
+                    session_id=state.id,
                 )
+            # Attach the live registry/context so PATCH /api/sessions/{id} can
+            # re-bind scope for subsequent tool calls of this running session.
+            with state.lock:
+                state.active_tools = tools
+                state.active_mcp_context = mcp_context
+                self._apply_active_scope(state, list(state.scope))
             skills = normalize_skill_context(
                 self.skills_store.resolve(state.skills)
             )
@@ -1897,12 +2610,25 @@ class SessionManager:
                 skills=skills,
             )
         finally:
+            cleanup_pivots = getattr(tools, "cleanup_pivots", None)
+            if callable(cleanup_pivots):
+                try:
+                    cleanup_pivots()
+                except Exception:  # noqa: BLE001 - session teardown must continue
+                    pass
+            try:
+                self.mcp_service.close_session(state.id)
+            except Exception:
+                pass
             if runtime is not None:
                 try:
                     runtime.stop(state.id)
                 except Exception:
                     pass
             with state.lock:
+                if tools is not None and state.active_tools is tools:
+                    state.active_tools = None
+                    state.active_mcp_context = None
                 if state.llm_client is client:
                     state.llm_client = None
 
@@ -1934,9 +2660,10 @@ class SessionManager:
         )
 
         def finish(success: bool, stop_reason: str, summary: str) -> None:
-            state.summary = summary
             duration = round(time.monotonic() - started, 3)
-            state.duration_s = duration
+            with state.lock:
+                state.summary = summary
+                state.duration_s = duration
             logger.emit(
                 "assistant_message",
                 agent="system",
@@ -2169,6 +2896,17 @@ class SessionManager:
         state = self.get(session_id)
         events = self.events_payload(state)
         snap = self.snapshot(state, include_events=False)
+        manifest = state.task_manifest
+        if manifest is None:
+            try:
+                manifest = load_task(state.task_id, self.tasks_dir)
+            except ManifestError:
+                manifest = None
+        if manifest is not None:
+            if not snap.get("target") and manifest.target is not None:
+                snap["target"] = manifest.target.base_url
+            if not snap.get("instructions"):
+                snap["instructions"] = manifest.objective or manifest.description
         project = (
             self.projects.get_optional(state.project_id)
             if state.project_id
@@ -2369,6 +3107,39 @@ class SessionManager:
                 continue
         return changed
 
+    @staticmethod
+    def _relocate_session_log(old_log: Path, new_log: Path) -> None:
+        """Move a session log/run dir, merging events already appended to the new path."""
+
+        try:
+            old_resolved = old_log.resolve()
+            new_resolved = new_log.resolve()
+            if old_resolved == new_resolved:
+                return
+            if old_resolved.is_file():
+                new_resolved.parent.mkdir(parents=True, exist_ok=True)
+                if new_resolved.exists():
+                    # The logger may already have written events to the new
+                    # path after the switch. Old events come first; append the
+                    # freshly written bytes instead of deleting them.
+                    try:
+                        merged = old_resolved.read_bytes() + new_resolved.read_bytes()
+                        tmp = new_resolved.with_name(new_resolved.name + ".merge")
+                        tmp.write_bytes(merged)
+                        os.replace(tmp, new_resolved)
+                        old_resolved.unlink()
+                    except OSError:
+                        pass
+                else:
+                    shutil.move(str(old_resolved), str(new_resolved))
+            old_run = old_log.parent / old_log.stem
+            new_run = new_log.parent / new_log.stem
+            if old_run.is_dir() and not new_run.exists():
+                new_run.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(old_run), str(new_run))
+        except OSError:
+            pass
+
     def _detach_state(self, state: SessionState, project_id: str) -> bool:
         """Move a project session's meta/log into legacy no-project locations."""
 
@@ -2377,14 +3148,26 @@ class SessionManager:
                 return False
             old_log = Path(state.log_file)
             new_log = self.log_dir / f"{state.id}.jsonl"
-            state.project_id = None
-            state.updated_at = _utc_now()
-            state.log_file = new_log
-            if state.logger is not None:
-                try:
-                    state.logger.path = new_log
-                except Exception:
-                    pass
+            logger = state.logger
+            # Hold the logger's write lock while switching its path and moving
+            # the file so an in-flight emit cannot write to the old path after
+            # the move (which would orphan or lose that event).
+            logger_lock = getattr(logger, "_lock", None)
+            if logger_lock is not None:
+                logger_lock.acquire()
+            try:
+                state.project_id = None
+                state.updated_at = _utc_now()
+                state.log_file = new_log
+                if logger is not None:
+                    try:
+                        logger.path = new_log
+                    except Exception:
+                        pass
+                self._relocate_session_log(old_log, new_log)
+            finally:
+                if logger_lock is not None:
+                    logger_lock.release()
         self._persist_session(state)
         # Remove the now-stale new-layout metadata copy (the session no longer
         # belongs to a project and the legacy copy is authoritative).
@@ -2393,22 +3176,6 @@ class SessionManager:
             if old_new_meta.is_file():
                 safe_remove(old_new_meta, self.layout.root)
         except Exception:
-            pass
-        try:
-            old_resolved = old_log.resolve()
-            new_resolved = new_log.resolve()
-            if old_resolved != new_resolved:
-                if old_resolved.is_file():
-                    new_resolved.parent.mkdir(parents=True, exist_ok=True)
-                    if new_resolved.exists():
-                        new_resolved.unlink()
-                    shutil.move(str(old_resolved), str(new_resolved))
-                old_run = old_log.parent / old_log.stem
-                new_run = new_log.parent / new_log.stem
-                if old_run.is_dir() and not new_run.exists():
-                    new_run.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(old_run), str(new_run))
-        except OSError:
             pass
         return True
 
@@ -2496,6 +3263,12 @@ class SessionManager:
                 thread.join(timeout=5.0)
             except RuntimeError:
                 pass
+            if thread.is_alive():
+                # Never delete files/metadata while the runner thread can still
+                # emit events or recreate them.
+                raise SessionActiveError(
+                    "session runner is still finishing; retry deletion shortly"
+                )
         self._stop_runtime(session_id)
         project_id = state.project_id
         log_file = state.log_file
@@ -2549,6 +3322,10 @@ class SessionManager:
                     thread.join(timeout=5.0)
                 except RuntimeError:
                     pass
+                if thread.is_alive():
+                    raise ProjectActiveError(
+                        "project session runner is still finishing; retry deletion shortly"
+                    )
             self._stop_runtime(state.id)
         with self._lock:
             for state in states:

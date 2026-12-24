@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import Field, JsonValue
 
 from .models import StrictModel
+from .storage import redact_value
 
 
 class Fact(StrictModel):
@@ -81,7 +82,10 @@ class KnowledgeBase(StrictModel):
             id=f"A{len(self.attempts) + 1}",
             task_id=self.task_id,
             tool=tool,
-            args=args,
+            # KB snapshots are persisted on disk; never store raw credentials
+            # that may have been placed in tool arguments (Authorization,
+            # Cookie, tokens, passwords, proofs...).
+            args=redact_value(dict(args)),
             result=result,
             error=error,
             evidence_event=evidence_event,

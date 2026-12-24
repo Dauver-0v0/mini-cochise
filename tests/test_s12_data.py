@@ -167,3 +167,11 @@ def test_settings_do_not_expose_key_and_persist_preferences(
         assert reloaded["theme"] == "amber"
         on_disk = json.loads(settings_file.read_text(encoding="utf-8"))
         assert on_disk == {"cache_enabled": False, "theme": "amber"}
+
+        for theme in ("mono-light", "mono-dark", "amber"):
+            themed = client.put("/api/settings", json={"theme": theme})
+            assert themed.status_code == 200, themed.text
+            assert themed.json()["theme"] == theme
+            assert client.get("/api/settings").json()["theme"] == theme
+        rejected = client.put("/api/settings", json={"theme": "neon"})
+        assert rejected.status_code == 422

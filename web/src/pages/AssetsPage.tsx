@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type AssetGraph,
@@ -28,11 +28,15 @@ export function AssetsPage() {
   const [graphNodeId, setGraphNodeId] = useState<string | null>(null);
   const [graphReloadKey, setGraphReloadKey] = useState(0);
 
+  const loadSeqRef = useRef(0);
   const loadAssets = useCallback(async () => {
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
     setLoading(true);
     setLoadError("");
     try {
       const response = await api.getAssets();
+      if (loadSeqRef.current !== seq) return;
       const list = response.assets ?? [];
       setAssets(list);
       setSelectedId((previous) =>
@@ -41,9 +45,10 @@ export function AssetsPage() {
           : list[0]?.asset_id ?? "",
       );
     } catch (reason) {
+      if (loadSeqRef.current !== seq) return;
       setLoadError(errorMessage(reason, "加载资产台账失败"));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, []);
 
@@ -118,11 +123,7 @@ export function AssetsPage() {
     <div className="page assets-page">
       <header className="page-head">
         <div>
-          <p className="eyebrow">数据 · Assets</p>
           <h1>资产台账</h1>
-          <p className="page-sub">
-            按资产查看主机、端口、服务、技术栈、发现与证据，并用关系气泡图追溯证据链。
-          </p>
         </div>
         <div className="page-head__actions">
           <button
@@ -132,7 +133,7 @@ export function AssetsPage() {
             disabled={loading}
           >
             <Icon name="refresh" size={18} />
-            刷新资产
+            刷新
           </button>
         </div>
       </header>
@@ -145,7 +146,7 @@ export function AssetsPage() {
         <EmptyBlock
           icon="graph"
           title="暂无资产记录"
-          detail="运行 live 检测会话并产生资产观察后，资产会自动出现在这里。"
+          detail="运行实时检测并产生资产观察后，资产会自动出现在这里。"
         />
       ) : (
         <div className="assets-layout">
@@ -370,10 +371,10 @@ export function AssetsPage() {
               </>
             ) : (
               <EmptyBlock
-                icon="graph"
-                title="请选择一个资产"
-                detail="从左侧列表选择资产查看详情与关系图。"
-              />
+              icon="graph"
+              title="请选择一个资产"
+              detail="从列表选择资产查看详情与关系图。"
+            />
             )}
           </div>
         </div>

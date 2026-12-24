@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import Sequence
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -38,6 +38,38 @@ _HOST_TLDS = {
 
 def _normalize_host(host: str) -> str:
     return host.strip().lower().rstrip(".")
+
+
+def _normalize_scope_path(path: str) -> str | None:
+    """Decode and normalize a URL path for scope prefix checks.
+
+    Dot segments and encoded path separators are rejected instead of being
+    silently squashed: different HTTP clients/backends normalize them in
+    different ways, which would otherwise let ``/app/../admin`` match the
+    ``/app`` scope while the actual request reaches ``/admin``.
+    """
+
+    raw = path or "/"
+    if "\\" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    if re.search(r"%(?:2f|5c)", raw, re.I):
+        return None
+    try:
+        decoded = unquote(raw)
+        decoded_twice = unquote(decoded)
+    except Exception:
+        return None
+    for candidate in (decoded, decoded_twice):
+        if "\\" in candidate or any(
+            ord(ch) < 32 or ord(ch) == 127 for ch in candidate
+        ):
+            return None
+        if any(part in {".", ".."} for part in candidate.split("/")):
+            return None
+    normalized = re.sub(r"/{2,}", "/", decoded)
+    if not normalized.startswith("/"):
+        normalized = "/" + normalized
+    return normalized
 
 
 def _split_host_port(entry: str) -> tuple[str | None, int | None]:
@@ -96,7 +128,9 @@ def is_url_in_scope(url: str, scope: Sequence[str]) -> bool:
     except ValueError:
         return False
     target_host = _normalize_host(target.hostname)
-    target_path = target.path or "/"
+    target_path = _normalize_scope_path(target.path or "/")
+    if target_path is None:
+        return False
 
     for raw_entry in scope:
         if not isinstance(raw_entry, str) or not raw_entry.strip():
@@ -117,7 +151,9 @@ def is_url_in_scope(url: str, scope: Sequence[str]) -> bool:
                 continue
             if _normalize_host(parsed.hostname) != target_host or entry_port != target_port:
                 continue
-            prefix = parsed.path or "/"
+            prefix = _normalize_scope_path(parsed.path or "/")
+            if prefix is None:
+                continue
             if prefix == "/":
                 return True
             prefix = prefix.rstrip("/")
@@ -242,6 +278,40 @@ def _network_in_scope(network: ipaddress._BaseNetwork, scope: Sequence[str]) -> 
     return False
 
 
+def is_target_in_scope(host: str, port: int, scope: Sequence[str]) -> bool:
+    """Return True when ``host:port`` is covered by the task scope.
+
+    Used by network pivot tools before opening an SSH SOCKS control tunnel.
+    Entries may be URLs, ``host:port`` pairs, bare hosts/IPs (any port), or
+    CIDR networks (any port on a contained IP literal).  Host names are
+    compared literally, never resolved.
+    """
+
+    if not isinstance(host, str) or not host.strip():
+        return False
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return False
+    target_host = _normalize_host(host)
+    try:
+        address = ipaddress.ip_address(target_host)
+    except ValueError:
+        address = None
+    if address is not None:
+        for raw_entry in scope or []:
+            if not isinstance(raw_entry, str) or not raw_entry.strip():
+                continue
+            entry = raw_entry.strip()
+            if "://" in entry or "/" not in entry:
+                continue
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if address.version == network.version and address in network:
+                return True
+    return _host_in_scope(target_host, scope, port)
+
+
 def _looks_like_hostname(host: str) -> bool:
     labels = host.split(".")
     if len(labels) < 2 or any(not label for label in labels):
@@ -257,16 +327,31 @@ def _looks_like_hostname(host: str) -> bool:
     )
 
 
-def shell_scope_violation(command: str, scope: Sequence[str]) -> str | None:
+def shell_scope_violation(
+    command: str,
+    scope: Sequence[str],
+    *,
+    allowed_loopback_ports: Sequence[int] | None = None,
+) -> str | None:
     """Best-effort scope guard for explicit targets in a shell command.
 
     Extracts URLs, IPs/CIDRs and host-like tokens. Commands without explicit
     targets (for example ``ls`` or ``id``) are allowed. Container-level egress
     enforcement remains a separate boundary.
+
+    ``allowed_loopback_ports`` lets an explicitly opened in-container pivot
+    appear as ``127.0.0.1:<socks_port>`` in proxy flags (curl/nmap), without
+    widening scope to other loopback ports or other targets.
     """
 
     if not isinstance(command, str) or not command.strip():
         return None
+    loopback_ports: set[int] = set()
+    for value in allowed_loopback_ports or ():
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        if 1 <= value <= 65535:
+            loopback_ports.add(value)
     lowered = command.lower()
     for host in sorted(_FORBIDDEN_HOSTS):
         if host in lowered:
@@ -293,6 +378,11 @@ def shell_scope_violation(command: str, scope: Sequence[str]) -> str | None:
         except ValueError:
             continue
         if not _ip_in_scope(address, scope):
+            if address.is_loopback and loopback_ports:
+                tail = work[match.end() : match.end() + 8]
+                port_match = re.match(r":(\d{1,5})(?!\d)", tail)
+                if port_match and int(port_match.group(1)) in loopback_ports:
+                    continue
             return f"command IP is not within the allowed scope: {token}"
 
     for match in _HOST_TOKEN_RE.finditer(work):

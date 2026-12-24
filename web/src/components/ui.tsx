@@ -128,10 +128,6 @@ export const TERMINAL_STATUSES: ReadonlySet<SessionStatus> = new Set<SessionStat
   "stopped",
 ]);
 
-export function isTerminalStatus(status: SessionStatus): boolean {
-  return TERMINAL_STATUSES.has(status);
-}
-
 const STATUS_LABELS: Record<string, string> = {
   pending: "等待中",
   running: "运行中",
@@ -177,6 +173,20 @@ const ICONS: Record<string, ReactNode> = {
     </>
   ),
   folder: <path d="M3.5 6.5h5.6l2 2.6h9.4v10.4H3.5z" />,
+  file: (
+    <>
+      <path d="M6 3.5h8l4 4v13H6z" />
+      <path d="M14 3.5v4h4" />
+    </>
+  ),
+  upload: (
+    <>
+      <path d="M12 16V5" />
+      <path d="m7.8 9.2 4.2-4.2 4.2 4.2" />
+      <path d="M5 19.5h14" />
+    </>
+  ),
+  arrowUp: <path d="M12 19V5M6 11l6-6 6 6" />,
   report: (
     <>
       <path d="M6 3.5h8l4 4v13H6z" />
@@ -202,6 +212,13 @@ const ICONS: Record<string, ReactNode> = {
   tools: (
     <path d="M14.5 6.2a4 4 0 0 0-5.2 5L4 16.5 7.5 20l5.3-5.3a4 4 0 0 0 5-5.2l-2.6 2.6-2.6-.6-.6-2.6z" />
   ),
+  terminal: (
+    <>
+      <rect x="3" y="4.2" width="18" height="15.6" rx="2.4" />
+      <path d="m7 9 3 3-3 3M12.5 15h4.5" />
+    </>
+  ),
+  play: <path d="M8 5.5v13l10.5-6.5z" />,
   settings: (
     <>
       <circle cx="12" cy="12" r="3" />

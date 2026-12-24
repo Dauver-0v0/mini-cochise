@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import codecs
+import html as html_lib
 import json
+import re
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from threading import Event as ThreadEvent
 from typing import Any, Callable
@@ -23,6 +26,7 @@ from .llm_client import (
 from .logger import EventLogger
 from .models import ExecutionResult, PlannerTaskSpec, TaskManifest, ToolCall, ToolResult
 from .skills_store import normalize_skill_context
+from .storage import redact_text, redact_value
 from .tools import ToolRegistry
 
 DEFAULT_EXECUTOR_PROMPT_PATH = (
@@ -41,6 +45,121 @@ class ExecutorError(RuntimeError):
 
 def _truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit]
+
+
+# Proof tokens are only captured for token_hash tasks that explicitly allow
+# submit_proof.  Keep the families aligned with the lab seeds, historical lab
+# outputs and the token shapes redacted by the API/storage layer.  The audit
+# token has a fixed 32-hex form; the legacy/lab families use at least 8 hex.
+_PROOF_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"audit_[0-9a-f]{32}"
+    r"|(?:proof_upload|proof_db|proof_cmd|proof_lfi|upload|proof|cmd|lfi|upl|db)"
+    r"_[0-9a-f]{8,}"
+    r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_JSON_ESCAPE_RE = re.compile(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|["\\/bfnrt])')
+_JSON_SIMPLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+_PLACEHOLDER_PREFIXES = (
+    "...",
+    "..",
+    "\u2026",
+    "<redacted",
+    "[redacted",
+    "(redacted",
+    "<redact",
+    "[redact",
+    "<truncated",
+    "[truncated",
+    "(truncated",
+    "<trunc",
+    "[trunc",
+    "(trunc",
+)
+
+
+def _redact_proof_tokens(text: str) -> str:
+    """Mask every supported proof-token shape before it reaches a log."""
+
+    if not isinstance(text, str) or not text:
+        return text if isinstance(text, str) else ""
+    return _PROOF_TOKEN_RE.sub("<redacted-token>", text)
+
+
+def _decode_json_escapes(text: str) -> str:
+    """Decode nested JSON/JS-style escapes for token scanning only.
+
+    Tool output is often a JSON document embedded in another JSON string
+    (double-escaped quotes/backslashes), sometimes with ``\\uXXXX`` encoded
+    characters.  Repeatedly decoding a bounded number of layers lets the
+    scanner see the real ASCII token without changing what the model observes.
+    """
+
+    current = text
+    for _ in range(8):
+        def replace(match: re.Match[str]) -> str:
+            escape = match.group(1)
+            if escape[0] in ("u", "x"):
+                return chr(int(escape[1:], 16))
+            return _JSON_SIMPLE_ESCAPES[escape]
+
+        decoded = _JSON_ESCAPE_RE.sub(replace, current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
+def _iter_output_text(value: Any, *, depth: int = 0) -> Iterator[str]:
+    """Yield strings nested in a ToolResult output, including escaped copies."""
+
+    if depth > 8:
+        return
+    if isinstance(value, str):
+        yield value
+        decoded = _decode_json_escapes(value)
+        if decoded != value:
+            yield decoded
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_output_text(item, depth=depth + 1)
+        return
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _iter_output_text(item, depth=depth + 1)
+
+
+def _looks_truncated_placeholder(text: str, end: int) -> bool:
+    tail = text[end : end + 48].lstrip().lower()
+    return bool(tail) and tail.startswith(_PLACEHOLDER_PREFIXES)
+
+
+def _extract_proof_candidates(output: Any) -> list[str]:
+    """Extract unique, non-placeholder proof tokens from tool output."""
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for text in _iter_output_text(output):
+        for match in _PROOF_TOKEN_RE.finditer(text):
+            if _looks_truncated_placeholder(text, match.end()):
+                continue
+            token = match.group(0)
+            if token in seen:
+                continue
+            seen.add(token)
+            found.append(token)
+    return found
 
 
 def _add_usage(left: LLMUsage, right: LLMUsage | None) -> LLMUsage:
@@ -93,25 +212,49 @@ def _executor_repair_prompt(error: str) -> str:
     )
 
 
-def _mask_args(tool: str, args: dict[str, Any]) -> str:
-    safe = dict(args)
+def _mask_args(
+    tool: str, args: dict[str, Any], extra_secrets: tuple[str, ...] | list[str] = ()
+) -> str:
+    """Return a short, credential-redacted argument summary for logs/approvals.
+
+    Sensitive key names (Authorization, Cookie, token, password, proof, ...)
+    are masked recursively, known MCP/secret values are replaced even when
+    they appear under arbitrary keys, and the serialized result is redacted
+    again before truncation so a secret straddling the 500-char boundary is
+    not partially leaked.
+    """
+
+    safe = redact_value(dict(args), extra_secrets)
     if tool == "submit_proof" and "proof" in safe:
         safe["proof"] = "<redacted>"
-    return _truncate(json.dumps(safe, ensure_ascii=False, default=str), 500)
+    text = json.dumps(safe, ensure_ascii=False, default=str)
+    text = redact_text(text, extra_secrets)
+    text = _redact_proof_tokens(text)
+    return _truncate(text, 500)
 
 
 def _tool_result_summary(result: ToolResult) -> str:
     if not result.ok:
-        return _truncate(f"error: {result.error}", 500)
+        return _truncate(_redact_proof_tokens(f"error: {result.error}"), 500)
     output = result.output
     if isinstance(output, dict):
         if result.tool == "read_file":
             safe = {key: value for key, value in output.items() if key != "content"}
             content = output.get("content")
             safe["content_chars"] = len(content) if isinstance(content, str) else 0
-            return _truncate(json.dumps(safe, ensure_ascii=False, default=str), 500)
-        return _truncate(json.dumps(output, ensure_ascii=False, default=str), 500)
-    return _truncate(str(output), 500)
+            return _truncate(
+                _redact_proof_tokens(
+                    json.dumps(safe, ensure_ascii=False, default=str)
+                ),
+                500,
+            )
+        return _truncate(
+            _redact_proof_tokens(
+                json.dumps(output, ensure_ascii=False, default=str)
+            ),
+            500,
+        )
+    return _truncate(_redact_proof_tokens(str(output)), 500)
 
 
 def _model_observation(tool: str, result: ToolResult) -> dict[str, Any]:
@@ -121,6 +264,49 @@ def _model_observation(tool: str, result: ToolResult) -> dict[str, Any]:
         return {"tool": tool, "ok": False, "error": _truncate(str(result.error), 500)}
     output = result.output
     if isinstance(output, dict):
+        if tool == "http_request":
+            # Keep status/title/form metadata and a readable visible-text
+            # preview ahead of bulky raw HTML.  DVWA and similar apps put
+            # "Welcome"/"Logout" and command output far into the document;
+            # cutting the serialized dict at 1500 chars hid both from the
+            # Executor and caused repeated logins or lost command results.
+            safe = {
+                key: output[key]
+                for key in ("status_code", "url", "page_title", "auto_form")
+                if key in output
+            }
+            headers = output.get("headers")
+            if isinstance(headers, dict):
+                selected_headers = {
+                    name: headers[name]
+                    for name in ("server", "content-type", "location")
+                    if name in headers
+                }
+                if "www-authenticate" in headers:
+                    selected_headers["www-authenticate"] = headers[
+                        "www-authenticate"
+                    ]
+                if selected_headers:
+                    safe["headers"] = selected_headers
+            body = output.get("body")
+            if isinstance(body, str):
+                visible = re.sub(
+                    r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", body
+                )
+                visible = re.sub(r"(?s)<[^>]+>", " ", visible)
+                visible = re.sub(r"\s+", " ", html_lib.unescape(visible)).strip()
+                safe["body_chars"] = len(body)
+                head_limit = 1800
+                tail_limit = 1800
+                safe["body_visible_preview"] = visible[:head_limit]
+                if len(visible) > head_limit:
+                    # Command output and response tokens often sit at the end
+                    # of long HTML pages; expose both ends of the visible text.
+                    safe["body_visible_tail"] = visible[-tail_limit:]
+                safe["body_preview_truncated"] = len(visible) > head_limit
+            if "truncated" in output:
+                safe["truncated"] = output["truncated"]
+            return {"tool": tool, "ok": True, "output": safe}
         if tool == "read_file":
             content = output.get("content")
             safe = {key: value for key, value in output.items() if key != "content"}
@@ -264,6 +450,21 @@ class Executor:
             )
         if call.tool not in self.tools.available_tools:
             raise ValueError(f"tool is not ready/enabled: {call.tool}")
+
+    def _call_tool(self, tool: str, args: dict[str, Any]) -> ToolResult:
+        """Invoke a tool defensively; unexpected failures become ToolResult data."""
+
+        try:
+            result = self.tools.call(tool, args)
+        except Exception as exc:  # noqa: BLE001 - tool failures are reported as data
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                error=f"tool execution failed: {type(exc).__name__}: {exc}",
+            )
+        if not isinstance(result, ToolResult):
+            return ToolResult(tool=tool, ok=False, error="tool returned an invalid result")
+        return result
 
     def _ask_live(
         self,
@@ -409,6 +610,38 @@ class Executor:
                 confidence=0.6,
             )
 
+    def _capture_candidate_proofs(
+        self, call: ToolCall, result: ToolResult, evidence_event: str
+    ) -> list[str]:
+        """Deterministically retain proof tokens already present in tool output.
+
+        Only successful, non-submit_proof results of token_hash tasks that may
+        submit a proof are eligible.  The raw value stays in the KB for the
+        deterministic verifier; callers must only log the tool name, count and
+        source event id.
+        """
+
+        if (
+            not result.ok
+            or call.tool == "submit_proof"
+            or self.task.verifier.type != "token_hash"
+            or "submit_proof" not in self.task.allowed_tools
+        ):
+            return []
+        existing = {candidate.value for candidate in self.kb.candidate_proofs}
+        captured: list[str] = []
+        for value in _extract_proof_candidates(result.output):
+            if value in existing:
+                continue
+            existing.add(value)
+            self.kb.add_candidate_proof(
+                value=value,
+                source=evidence_event,
+                status="pending",
+            )
+            captured.append(value)
+        return captured
+
     @staticmethod
     def _make_result(
         *,
@@ -550,7 +783,18 @@ class Executor:
                     started=started,
                 )
 
-            args_summary = _mask_args(call.tool, call.args)
+            extra_secrets: tuple[str, ...] = ()
+            mcp_service = getattr(self.tools, "mcp_service", None)
+            if mcp_service is not None:
+                try:
+                    extra_secrets = tuple(
+                        str(value)
+                        for value in (mcp_service._secret_values() or [])
+                        if value
+                    )
+                except Exception:
+                    extra_secrets = ()
+            args_summary = _mask_args(call.tool, call.args, extra_secrets)
             self.logger.emit(
                 "tool_call",
                 agent="executor",
@@ -634,9 +878,9 @@ class Executor:
                         ),
                     )
                 else:
-                    tool_result = self.tools.call(call.tool, call.args)
+                    tool_result = self._call_tool(call.tool, call.args)
             else:
-                tool_result = self.tools.call(call.tool, call.args)
+                tool_result = self._call_tool(call.tool, call.args)
             used += 1
             if self.budget is not None:
                 self.budget.record_tool_step()
@@ -656,6 +900,22 @@ class Executor:
                 evidence_event=result_event.id or "unknown",
             )
             self._update_kb_from_tool(call, tool_result, result_event.id or "unknown")
+            captured_proofs = self._capture_candidate_proofs(
+                call, tool_result, result_event.id or "unknown"
+            )
+            if captured_proofs:
+                # Never include candidate values in logs: only the tool name,
+                # count and source tool_result event are safe to persist.
+                self.logger.emit(
+                    "kb_update",
+                    agent="executor",
+                    tool=call.tool,
+                    result_summary=(
+                        f"proof_candidates tool={call.tool} "
+                        f"count={len(captured_proofs)} "
+                        f"source_event={result_event.id or 'unknown'}"
+                    ),
+                )
 
             if call.tool == "submit_proof":
                 proof = call.args.get("proof")

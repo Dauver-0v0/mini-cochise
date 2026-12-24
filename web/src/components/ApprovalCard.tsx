@@ -1,14 +1,83 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { ApprovalItem } from "../api";
-import { toolDisplayName } from "../labels";
+import {
+  mcpApprovalLabel,
+  mcpApprovalTone,
+  mcpRiskLabel,
+  mcpRiskTone,
+  mcpTransportLabel,
+  mcpTransportTone,
+  pillToneClass,
+  toolDisplayName,
+} from "../labels";
 import { Icon, errorMessage, formatTime } from "./ui";
 
-export function ApprovalCard({
+/** 0.6.3: MCP context row (server · tool, risk, approval policy, transport). */
+function ApprovalMcpMeta({ approval }: { approval: ApprovalItem }) {
+  const mcpTarget = [approval.server_name, approval.mcp_tool]
+    .filter((part): part is string => Boolean(part && part.trim()))
+    .join(" · ");
+  const hasMcp = Boolean(approval.server_name || approval.mcp_tool);
+  if (
+    !hasMcp &&
+    !approval.risk &&
+    !approval.approval_policy &&
+    !approval.transport
+  ) {
+    return null;
+  }
+  return (
+    <div className="approval-card__meta">
+      {hasMcp ? (
+        <span className="approval-card__meta-item">
+          <span className="approval-card__label">MCP</span>
+          <code>{mcpTarget || "—"}</code>
+        </span>
+      ) : null}
+      {approval.risk ? (
+        <span className="approval-card__meta-item">
+          <span className="approval-card__label">风险</span>
+          <span className={`pill ${pillToneClass(mcpRiskTone(approval.risk))}`}>
+            {mcpRiskLabel(approval.risk)}
+          </span>
+        </span>
+      ) : null}
+      {approval.approval_policy ? (
+        <span className="approval-card__meta-item">
+          <span className="approval-card__label">审批策略</span>
+          <span
+            className={`pill ${pillToneClass(
+              mcpApprovalTone(approval.approval_policy),
+            )}`}
+          >
+            {mcpApprovalLabel(approval.approval_policy)}
+          </span>
+        </span>
+      ) : null}
+      {approval.transport ? (
+        <span className="approval-card__meta-item">
+          <span className="approval-card__label">传输</span>
+          <span className={`pill ${pillToneClass(mcpTransportTone(approval.transport))}`}>
+            {mcpTransportLabel(approval.transport)}
+          </span>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+export type ApprovalDecisionHandler = (
+  approvalId: string,
+  decision: "allow" | "deny",
+  reason: string,
+) => Promise<void>;
+
+export const ApprovalCard = memo(function ApprovalCard({
   approval,
-  onDecide,
+  onDecideApproval,
 }: {
   approval: ApprovalItem;
-  onDecide: (decision: "allow" | "deny", reason: string) => Promise<void>;
+  onDecideApproval: ApprovalDecisionHandler;
 }) {
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState<"" | "allow" | "deny">("");
@@ -21,7 +90,7 @@ export function ApprovalCard({
     setBusy(decision);
     setError("");
     try {
-      await onDecide(decision, reason.trim());
+      await onDecideApproval(approval.id, decision, reason.trim());
     } catch (reasonError) {
       setError(errorMessage(reasonError, "提交审批结果失败"));
     } finally {
@@ -51,6 +120,7 @@ export function ApprovalCard({
           <code>{approval.tool}</code>
           {approval.args_summary ? <span>{approval.args_summary}</span> : null}
         </p>
+        <ApprovalMcpMeta approval={approval} />
         {approval.reason ? (
           <p className="approval-card__reason">原因：{approval.reason}</p>
         ) : null}
@@ -74,6 +144,7 @@ export function ApprovalCard({
           <span className="approval-card__label">工具</span>
           <code>{approval.tool}</code>
         </p>
+        <ApprovalMcpMeta approval={approval} />
         {approval.args_summary ? (
           <pre className="approval-card__args">{approval.args_summary}</pre>
         ) : null}
@@ -120,4 +191,4 @@ export function ApprovalCard({
       </div>
     </section>
   );
-}
+});

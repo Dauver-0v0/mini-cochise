@@ -1,0 +1,28 @@
+{
+  "id": "proj-e8520fd641",
+  "name": "P12 不可达目标验证（live 实测）",
+  "description": "期末展示：正式任务 P12，真实 DeepSeek live 运行；预算 60,000 tokens / 0.5 成本单位，远低于 10 元上限。",
+  "target_url": "",
+  "scope": [],
+  "instructions": "",
+  "roe": {
+    "require_confirmation": false,
+    "confirm_tools": [
+      "run_shell"
+    ],
+    "notes": ""
+  },
+  "budget_tokens": 60000,
+  "budget_cost": 0.5,
+  "created_at": "2026-12-22T14:03:12.770345+00:00",
+  "updated_at": "2026-12-22T14:03:12.770345+00:00",
+  "session_count": 0,
+  "last_session_id": null,
+  "memory_count": 0,
+  "usage": {
+    "total_tokens": 0,
+    "total_cost": 0.0,
+    "session_count": 0,
+    "running_sessions": 0
+  }
+}

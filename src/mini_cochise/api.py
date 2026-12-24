@@ -86,8 +86,10 @@ from .tools.registry import (
     DEFAULT_ATTACKER_CONTAINER,
     MAX_HTTP_TIMEOUT_S,
     MAX_SHELL_TIMEOUT_S,
+    PIVOT_TOOL_NAMES,
+    PLUGIN_META_TOOL_NAMES,
 )
-from .tool_onboarding import GitHubToolService
+from .tool_onboarding import GitHubDiscoveryError, GitHubToolService
 from . import __version__
 
 SessionMode = Literal["mock", "live"]
@@ -97,7 +99,7 @@ SESSION_LOG_DIR = storage_paths.SESSION_LOG_DIR
 UI_SETTINGS_PATH = storage_paths.UI_SETTINGS_PATH
 ASSET_REGISTRY_PATH = storage_paths.ASSET_REGISTRY_PATH
 FRONTEND_DIST = PROJECT_ROOT / "web" / "dist"
-_THEMES = {"obsidian", "amber", "mint"}
+_THEMES = {"obsidian", "amber", "mint", "mono-light", "mono-dark"}
 _TOKEN_RE = re.compile(r"\b(?:cmd|lfi|upl|audit|proof_db)_[0-9a-f]{8,}\b", re.I)
 _SENSITIVE_KEYS = {"proof", "token", "password", "access_proof", "audit_token"}
 _ASSET_CACHE: dict[Any, tuple[float, AssetRegistry]] = {}
@@ -133,6 +135,8 @@ class SessionUpdateRequest(BaseModel):
     archived: bool | None = None
     team_enabled: bool | None = None
     reasoning_effort: ReasoningEffort | None = None
+    permission_mode: PermissionMode | None = None
+    scope: list[str] | None = None
 
 
 class ForkSessionRequest(BaseModel):
@@ -172,7 +176,7 @@ class UpdateSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cache_enabled: bool | None = None
-    theme: Literal["obsidian", "amber", "mint"] | None = None
+    theme: Literal["obsidian", "amber", "mint", "mono-light", "mono-dark"] | None = None
     default_mode: SessionMode | None = None
     roles: dict[str, RoleAssignmentRequest] | None = None
     budgets: dict[str, int | float] | None = None
@@ -218,6 +222,45 @@ class ChatMessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str
+
+
+class ConsoleExecRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    command: str
+    timeout_s: float = 30.0
+    host_id: str = "attacker"
+
+
+class ControlHostCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    url: str
+    request_target: str
+    root: str = "/"
+    node_id: str | None = None
+
+
+class ControlFileWriteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    content_base64: str
+    overwrite: bool = True
+
+
+class ControlPathRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+
+
+class ControlRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    new_path: str
 
 
 class ReviewRequest(BaseModel):
@@ -275,6 +318,29 @@ class GitHubOnboardingRequest(BaseModel):
     repo_url: str
 
 
+class GitHubDiscoverPluginsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1)
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class PluginInstallRequestCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo_url: str
+    query: str = ""
+    reason: str = ""
+    source: Literal["user", "agent"] = "user"
+    session_id: str | None = None
+
+
+class PluginInstallRequestReject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = ""
+
+
 class SkillCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -303,9 +369,14 @@ class McpServerCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    command: str
+    transport: str = "stdio"
+    runtime: str = "container"
+    command: str = ""
     args: list[str] | None = None
     env: dict[str, str] | None = None
+    url: str = ""
+    headers: dict[str, str] | None = None
+    image: str | None = None
     timeout_s: int | None = None
     enabled: bool | None = None
 
@@ -314,9 +385,14 @@ class McpServerUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = None
+    transport: str | None = None
+    runtime: str | None = None
     command: str | None = None
     args: list[str] | None = None
     env: dict[str, str] | None = None
+    url: str | None = None
+    headers: dict[str, str] | None = None
+    image: str | None = None
     timeout_s: int | None = None
     enabled: bool | None = None
 
@@ -325,6 +401,27 @@ class McpServerToggleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     enabled: bool
+
+
+class McpImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mcpServers: dict[str, Any] | None = None
+    config: dict[str, Any] | None = None
+    runtime: str = "container"
+    timeout_s: int | None = None
+    probe: bool = False
+    enabled: bool = True
+
+
+class McpToolPolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    # Keep these as plain strings so invalid values map to HTTP 400 through
+    # McpValidationError (rather than FastAPI's generic 422).
+    risk: str | None = None
+    approval: str | None = None
 
 
 def _event_number(event_id: str | None) -> int:
@@ -357,6 +454,95 @@ def _relative_path(path: Path) -> str:
         return path.resolve().relative_to(PROJECT_ROOT).as_posix()
     except ValueError:
         return str(path)
+
+
+class _LocalGuardMiddleware:
+    """Reject cross-origin state changes and add baseline browser headers.
+
+    The workbench is a localhost single-user app with no login.  Browsers can
+    still be tricked into posting from another origin, so state-changing
+    requests that carry a non-local ``Origin`` are rejected.  Non-browser API
+    clients (no Origin header) keep working unchanged.  This is a lightweight
+    CSRF guard, not a replacement for authentication when exposing the app.
+    """
+
+    _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    @staticmethod
+    def _security_headers() -> list[tuple[bytes, bytes]]:
+        return [
+            (b"x-frame-options", b"DENY"),
+            (b"x-content-type-options", b"nosniff"),
+            (b"referrer-policy", b"same-origin"),
+        ]
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get("method", "GET")).upper()
+        headers = {
+            key.lower(): value for key, value in (scope.get("headers") or [])
+        }
+        if method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = headers.get(b"origin")
+            if origin:
+                hostname = ""
+                try:
+                    parsed_origin = urlsplit(origin.decode("latin-1"))
+                    hostname = (parsed_origin.hostname or "").lower()
+                    scheme_ok = parsed_origin.scheme in {"http", "https"}
+                except Exception:
+                    scheme_ok = False
+                if not scheme_ok or hostname not in self._LOCAL_HOSTS:
+                    body = b'{"detail":"cross-origin request rejected"}'
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 403,
+                            "headers": [
+                                (b"content-type", b"application/json"),
+                                (b"content-length", str(len(body)).encode()),
+                                *self._security_headers(),
+                            ],
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": body})
+                    return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                response_headers = list(message.get("headers") or [])
+                existing = {key.lower() for key, _ in response_headers}
+                for key, value in self._security_headers():
+                    if key not in existing:
+                        response_headers.append((key, value))
+                message["headers"] = response_headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def _mtime_or_zero(path: Path) -> float:
+    """Sort key that survives a log file disappearing mid-request."""
+
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _file_signature(path: Path) -> tuple[str, int, int]:
+    """Cache-key tuple for a log file; missing/unreadable files sort last."""
+
+    try:
+        stat = path.stat()
+    except OSError:
+        return (str(path), 0, 0)
+    return (str(path), stat.st_mtime_ns, stat.st_size)
 
 
 def _redact_value(value: Any) -> Any:
@@ -405,7 +591,7 @@ def _log_files(manager: SessionManager | None = None) -> list[Path]:
             for path in sorted(projects_root.glob("*/sessions/*.jsonl")):
                 if path not in files:
                     files.append(path)
-    return sorted(files, key=lambda path: path.stat().st_mtime, reverse=True)
+    return sorted(files, key=_mtime_or_zero, reverse=True)
 
 
 def _find_log(run_id: str) -> Path | None:
@@ -621,7 +807,10 @@ def _artifacts() -> list[dict[str, Any]]:
         path = PROJECT_ROOT / relative
         if not path.is_file():
             continue
-        stat = path.stat()
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
         rows.append(
             {
                 "id": relative,
@@ -1016,7 +1205,7 @@ def _knowledge(query: str = "") -> dict[str, Any]:
     total = 0
     files = sorted(
         storage_paths.DATA_DIR.glob("**/kb.json"),
-        key=lambda path: path.stat().st_mtime,
+        key=_mtime_or_zero,
         reverse=True,
     )
     for path in files:
@@ -1050,6 +1239,10 @@ def _knowledge(query: str = "") -> dict[str, Any]:
             total += 1
             if needle and needle not in haystack:
                 continue
+            try:
+                confidence = float(fact.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
             facts.append(
                 {
                     "id": f"{run_id}:{fact.get('id', '')}",
@@ -1058,7 +1251,7 @@ def _knowledge(query: str = "") -> dict[str, Any]:
                     "run_id": run_id,
                     "type": fact_type,
                     "value": value,
-                    "confidence": float(fact.get("confidence") or 0.0),
+                    "confidence": confidence,
                     "source": source,
                     "evidence_event": evidence_event,
                     "tags": tags,
@@ -1074,10 +1267,7 @@ def _asset_registry(manager: SessionManager | None = None) -> AssetRegistry:
     extra_scopes: list[str] = []
     if manager is not None:
         extra_observations, extra_scopes = manager.custom_asset_inputs()
-    signature = tuple(
-        (str(path), path.stat().st_mtime_ns, path.stat().st_size)
-        for path in log_files[:200]
-    )
+    signature = tuple(_file_signature(path) for path in log_files[:200])
     key: Any = (
         str(Path(ASSET_REGISTRY_PATH)),
         signature,
@@ -1102,6 +1292,9 @@ def _asset_registry(manager: SessionManager | None = None) -> AssetRegistry:
         extra_scopes=extra_scopes,
     )
     with _ASSET_CACHE_LOCK:
+        for stale_key, (recorded_at, _registry) in list(_ASSET_CACHE.items()):
+            if now - recorded_at >= _ASSET_CACHE_TTL_S:
+                _ASSET_CACHE.pop(stale_key, None)
         _ASSET_CACHE[key] = (time.monotonic(), registry)
     return registry
 
@@ -1168,6 +1361,16 @@ def _custom_task_from_request(
             "(run_shell, read_file, http_request), an enabled external tool "
             "or an enabled MCP tool"
         )
+    # Custom-target agents may discover and request plugins. These meta tools
+    # are appended only after the original real-tool validation succeeds.
+    for meta_tool in PLUGIN_META_TOOL_NAMES:
+        if meta_tool not in allowed_tools:
+            allowed_tools.append(meta_tool)
+    # Session-scoped SSH SOCKS pivot tools (0.6.3). Appended only after the
+    # original real-tool validation succeeded; formal tasks never receive them.
+    for pivot_tool in PIVOT_TOOL_NAMES:
+        if pivot_tool not in allowed_tools:
+            allowed_tools.append(pivot_tool)
 
     instructions = (request.instructions or "").strip() or (
         "Perform authorized reconnaissance of the target and report the "
@@ -1289,6 +1492,10 @@ def create_app(
         try:
             yield
         finally:
+            try:
+                mgr.mcp_service.close_all()
+            except Exception:
+                pass
             for state in list(mgr.sessions.values()):
                 state.stop_event.set()
 
@@ -1297,6 +1504,7 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.add_middleware(_LocalGuardMiddleware)
     app.state.manager = mgr
     app.state.tool_service = tool_svc
 
@@ -1357,7 +1565,7 @@ def create_app(
         return status.model_dump(mode="json")
 
     @app.post("/api/sessions", status_code=201)
-    async def create_session(request: CreateSessionRequest | None = None) -> dict[str, Any]:
+    def create_session(request: CreateSessionRequest | None = None) -> dict[str, Any]:
         payload = request or CreateSessionRequest()
         project: dict[str, Any] | None = None
         try:
@@ -1577,7 +1785,7 @@ def create_app(
         return mgr.snapshot(state, include_events=False)
 
     @app.post("/api/sessions/{session_id}/retry", status_code=201)
-    async def retry_session(session_id: str) -> dict[str, Any]:
+    def retry_session(session_id: str) -> dict[str, Any]:
         try:
             state = mgr.retry(session_id)
         except KeyError as exc:
@@ -1600,6 +1808,130 @@ def create_app(
             raise HTTPException(status_code=404, detail="session not found") from exc
         except ProjectBudgetExceeded as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/console/exec")
+    def session_console_exec(
+        session_id: str, request: ConsoleExecRequest
+    ) -> dict[str, Any]:
+        """Operator-issued shell command through the session's governed tools."""
+
+        try:
+            return mgr.console_exec(
+                session_id,
+                request.command,
+                timeout_s=request.timeout_s,
+                host_id=request.host_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/control/hosts")
+    def list_control_hosts(session_id: str) -> dict[str, Any]:
+        try:
+            return mgr.control_list_hosts(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/control/hosts", status_code=201)
+    def register_control_host(
+        session_id: str, request: ControlHostCreateRequest
+    ) -> dict[str, Any]:
+        try:
+            return mgr.control_register_host(session_id, request.model_dump())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/sessions/{session_id}/control/hosts/{host_id}")
+    def delete_control_host(session_id: str, host_id: str) -> dict[str, Any]:
+        try:
+            return mgr.control_delete_host(session_id, host_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/control/hosts/{host_id}/files")
+    def list_control_files(
+        session_id: str, host_id: str, path: str | None = None
+    ) -> dict[str, Any]:
+        try:
+            return mgr.control_list_files(session_id, host_id, path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/control/hosts/{host_id}/files/content")
+    def read_control_file(
+        session_id: str,
+        host_id: str,
+        path: str,
+        max_bytes: int = 512 * 1024,
+    ) -> dict[str, Any]:
+        try:
+            return mgr.control_read_file(
+                session_id, host_id, path, max_bytes=max_bytes
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/control/hosts/{host_id}/files/upload")
+    def upload_control_file(
+        session_id: str,
+        host_id: str,
+        request: ControlFileWriteRequest,
+    ) -> dict[str, Any]:
+        try:
+            return mgr.control_write_file(
+                session_id, host_id, request.model_dump()
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/control/hosts/{host_id}/files/mkdir")
+    def mkdir_control_file(
+        session_id: str, host_id: str, request: ControlPathRequest
+    ) -> dict[str, Any]:
+        try:
+            return mgr.control_make_dir(session_id, host_id, request.path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/control/hosts/{host_id}/files/delete")
+    def delete_control_file(
+        session_id: str, host_id: str, request: ControlPathRequest
+    ) -> dict[str, Any]:
+        try:
+            return mgr.control_delete_file(session_id, host_id, request.path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/control/hosts/{host_id}/files/rename")
+    def rename_control_file(
+        session_id: str, host_id: str, request: ControlRenameRequest
+    ) -> dict[str, Any]:
+        try:
+            return mgr.control_rename_file(
+                session_id, host_id, request.path, request.new_path
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1694,7 +2026,12 @@ def create_app(
         last_event = _event_number(request.headers.get("last-event-id"))
 
         async def stream() -> AsyncIterator[str]:
-            queue, history, status = mgr.subscribe(session_id)
+            try:
+                queue, history, status = mgr.subscribe(session_id)
+            except KeyError:
+                # The session was deleted between the route check and the
+                # first stream iteration; end the stream cleanly.
+                return
             seen: set[str] = set()
 
             def emit(event: Event) -> str | None:
@@ -1834,7 +2171,7 @@ def create_app(
         except SkillError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # ------------------------------------------------------------------ MCP servers (0.6.2)
+    # ------------------------------------------------------------------ MCP servers (0.6.3)
     @app.get("/api/mcp/servers")
     def list_mcp_servers() -> dict[str, Any]:
         return {"servers": mgr.mcp_service.list_servers()}
@@ -1844,9 +2181,14 @@ def create_app(
         try:
             return mgr.mcp_service.create_server(
                 name=request.name,
+                transport=request.transport,
+                runtime=request.runtime,
                 command=request.command,
                 args=request.args or [],
                 env=request.env or {},
+                url=request.url,
+                headers=request.headers or {},
+                image=request.image,
                 timeout_s=request.timeout_s,
                 enabled=True if request.enabled is None else request.enabled,
             )
@@ -1860,13 +2202,19 @@ def create_app(
         changes = request.model_dump(exclude_unset=True)
         kwargs: dict[str, Any] = {
             "name": changes.get("name"),
+            "transport": changes.get("transport"),
+            "runtime": changes.get("runtime"),
             "command": changes.get("command"),
             "args": changes.get("args"),
+            "url": changes.get("url"),
+            "image": changes.get("image"),
             "timeout_s": changes.get("timeout_s"),
             "enabled": changes.get("enabled"),
         }
         if "env" in changes:
             kwargs["env"] = changes["env"]
+        if "headers" in changes:
+            kwargs["headers"] = changes["headers"]
         try:
             return mgr.mcp_service.update_server(server_id, **kwargs)
         except KeyError as exc:
@@ -1899,6 +2247,70 @@ def create_app(
             return mgr.mcp_service.refresh_server(server_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="MCP server not found") from exc
+        except McpValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mcp/servers/{server_id}/test")
+    def test_mcp_server(server_id: str) -> dict[str, Any]:
+        try:
+            return mgr.mcp_service.refresh_server(server_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="MCP server not found") from exc
+        except McpValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mcp/servers/{server_id}/logs")
+    def mcp_server_logs(server_id: str, limit: int = 200) -> dict[str, Any]:
+        try:
+            return mgr.mcp_service.get_logs(server_id, limit=max(1, min(500, int(limit))))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="MCP server not found") from exc
+
+    @app.put("/api/mcp/servers/{server_id}/tools/{tool_name:path}")
+    def update_mcp_tool_policy(
+        server_id: str,
+        tool_name: str,
+        request: McpToolPolicyRequest,
+    ) -> dict[str, Any]:
+        if request.enabled is None and request.risk is None and request.approval is None:
+            raise HTTPException(status_code=400, detail="at least one policy field is required")
+        try:
+            return mgr.mcp_service.update_tool_policy(
+                server_id,
+                tool_name,
+                enabled=request.enabled,
+                risk=request.risk,
+                approval=request.approval,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="MCP server or tool not found") from exc
+        except McpValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mcp/templates")
+    def mcp_templates() -> dict[str, Any]:
+        return {"templates": mgr.mcp_service.list_templates()}
+
+    @app.post("/api/mcp/import", status_code=201)
+    def import_mcp_servers(request: McpImportRequest) -> dict[str, Any]:
+        if request.mcpServers is not None:
+            payload: dict[str, Any] = {"mcpServers": request.mcpServers}
+        elif request.config is not None:
+            payload = request.config
+        else:
+            raise HTTPException(
+                status_code=400, detail="mcpServers or config is required"
+            )
+        try:
+            return mgr.mcp_service.import_servers(
+                payload,
+                runtime=request.runtime,
+                timeout_s=request.timeout_s,
+                enabled=request.enabled,
+                probe=request.probe,
+            )
+        except McpValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/tools/from-github", status_code=202)
     def add_tool_from_github(request: GitHubOnboardingRequest) -> dict[str, Any]:
@@ -1931,6 +2343,69 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"job_id": job.id, "status": job.status}
+
+    @app.post("/api/tools/discover-github")
+    def discover_github_plugins(
+        request: GitHubDiscoverPluginsRequest,
+    ) -> dict[str, Any]:
+        try:
+            result = tool_svc.discover_github_plugins(request.query, request.limit)
+        except GitHubDiscoveryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return result.model_dump(mode="json")
+
+    @app.post("/api/tools/install-requests", status_code=201)
+    def create_plugin_install_request(
+        request: PluginInstallRequestCreate,
+    ) -> dict[str, Any]:
+        try:
+            created = tool_svc.create_install_request(
+                repo_url=request.repo_url,
+                query=request.query,
+                reason=request.reason,
+                source=request.source,
+                session_id=request.session_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return created.model_dump(mode="json")
+
+    @app.get("/api/tools/install-requests")
+    def list_plugin_install_requests() -> dict[str, Any]:
+        return {
+            "requests": [
+                item.model_dump(mode="json")
+                for item in tool_svc.list_install_requests()
+            ]
+        }
+
+    @app.post("/api/tools/install-requests/{request_id}/approve")
+    def approve_plugin_install_request(request_id: str) -> dict[str, Any]:
+        try:
+            approved = tool_svc.approve_install_request(request_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="install request not found") from exc
+        except GitHubDiscoveryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return approved.model_dump(mode="json")
+
+    @app.post("/api/tools/install-requests/{request_id}/reject")
+    def reject_plugin_install_request(
+        request_id: str,
+        request: PluginInstallRequestReject | None = None,
+    ) -> dict[str, Any]:
+        reason = request.reason if request is not None else ""
+        try:
+            rejected = tool_svc.reject_install_request(request_id, reason=reason)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="install request not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return rejected.model_dump(mode="json")
 
     @app.post("/api/tools/{tool_id}/enable")
     def enable_tool(tool_id: str) -> dict[str, Any]:
@@ -2307,7 +2782,11 @@ def create_app(
         if full_path == "api" or full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not Found")
         dist = FRONTEND_DIST.resolve()
-        candidate = (dist / full_path).resolve()
+        try:
+            candidate = (dist / full_path).resolve()
+        except (OSError, ValueError):
+            # e.g. NUL bytes or platform-invalid characters in the URL path
+            raise HTTPException(status_code=404, detail="Not Found")
         try:
             candidate.relative_to(dist)
         except ValueError:

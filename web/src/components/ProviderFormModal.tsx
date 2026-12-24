@@ -114,7 +114,9 @@ export function ProviderFormModal({
       title={isEdit ? `编辑供应商：${editing?.name ?? ""}` : "新增模型供应商"}
       subtitle="密钥只保存在后端，接口只回显是否已配置与末 4 位。"
       size="md"
-      onClose={onClose}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
       footer={
         <>
           <button

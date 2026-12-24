@@ -67,6 +67,8 @@ def build_release(version: str, output_dir: Path, *, skip_build: bool = False) -
         _copy_file(ROOT / "uv.lock", stage / "uv.lock")
         _copy_file(ROOT / "docs" / "release" / "README.md", stage / "README.md")
         _copy_file(ROOT / "docs" / "release" / ".env.example", stage / ".env.example")
+        # Course demo target fixture (local Acme static site for live demos).
+        _copy_tree(ROOT / "demo", stage / "demo")
 
         # The release ships the attacker runtime, not the VM target lab.
         _copy_file(
@@ -90,7 +92,14 @@ def build_release(version: str, output_dir: Path, *, skip_build: bool = False) -
 
         scripts = stage / "scripts"
         scripts.mkdir(parents=True, exist_ok=True)
-        for name in ("common.ps1", "start.ps1", "start-agent.ps1", "check_env.ps1"):
+        for name in (
+            "common.ps1",
+            "start.ps1",
+            "start-agent.ps1",
+            "check_env.ps1",
+            "demo-target.ps1",
+            "demo-target.py",
+        ):
             _copy_file(ROOT / "scripts" / name, scripts / name)
 
         web = stage / "web"

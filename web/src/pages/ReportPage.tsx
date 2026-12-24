@@ -1,19 +1,22 @@
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   type KeyboardEvent,
 } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   api,
+  type ApiEvent,
   type Report,
   type ReviewState,
   type SessionRecord,
 } from "../api";
 import { useApp } from "../state";
-import { isQaSession } from "../labels";
+import { isQaSession, toolDisplayName } from "../labels";
 import { Markdown } from "../components/Markdown";
+import { Modal } from "../components/Modal";
 import {
   ErrorBlock,
   Feedback,
@@ -49,6 +52,46 @@ interface AskItem {
   error?: string;
 }
 
+function prettyEvidencePayload(value?: string | null): string {
+  const text = value ?? "";
+  if (!text.trim()) return "（无）";
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return text;
+  }
+}
+
+function EvidenceLinkedText({
+  text,
+  onEvidence,
+}: {
+  text: string;
+  onEvidence: (eventId: string) => void;
+}) {
+  const parts = text.split(/(#E\d+)/g);
+  return (
+    <>
+      {parts.map((part, index) =>
+        /^#E\d+$/.test(part) ? (
+          <button
+            key={`${index}-${part}`}
+            type="button"
+            className="evidence-ref"
+            title={`查看证据回放 ${part}`}
+            aria-label={`查看证据 ${part}`}
+            onClick={() => onEvidence(part.slice(1))}
+          >
+            {part}
+          </button>
+        ) : (
+          <span key={`${index}-text`}>{part}</span>
+        ),
+      )}
+    </>
+  );
+}
+
 export function ReportPage() {
   const { id = "" } = useParams();
   const { rememberContext } = useApp();
@@ -58,6 +101,8 @@ export function ReportPage() {
   const [loading, setLoading] = useState(true);
   const [reportError, setReportError] = useState("");
   const [sessionError, setSessionError] = useState("");
+  const [summaryCollapsed, setSummaryCollapsed] = useState(false);
+  const [evidenceId, setEvidenceId] = useState<string | null>(null);
 
   const [review, setReview] = useState<ReviewState>({
     status: "pending",
@@ -73,8 +118,11 @@ export function ReportPage() {
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
 
+  const loadSeqRef = useRef(0);
   const load = useCallback(async () => {
     if (!id) return;
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
     setLoading(true);
     setReportError("");
     setSessionError("");
@@ -82,6 +130,9 @@ export function ReportPage() {
       api.getSessionReport(id),
       api.getSession(id),
     ]);
+    /* Navigating to another report while this request is in flight must not
+       let the old report overwrite the new route's state. */
+    if (loadSeqRef.current !== seq) return;
     if (reportResult.status === "fulfilled") {
       setReport(reportResult.value);
     } else {
@@ -120,7 +171,13 @@ export function ReportPage() {
     setQuestion("");
     setReviewError("");
     setReviewSaved("");
+    setSummaryCollapsed(false);
+    setEvidenceId(null);
   }, [id]);
+
+  const openEvidence = useCallback((rawId: string) => {
+    setEvidenceId(rawId.replace(/^#/, ""));
+  }, []);
 
   const saveReview = async () => {
     if (savingReview || !session) return;
@@ -246,6 +303,16 @@ export function ReportPage() {
     { label: "耗时", value: formatDuration(stats?.duration_s ?? 0) },
   ];
   const findings = report?.findings ?? [];
+  const evidenceEvents: ApiEvent[] = session?.events ?? [];
+  const evidenceIndex =
+    evidenceId === null
+      ? -1
+      : evidenceEvents.findIndex((event) => event.id === evidenceId);
+  const evidenceEvent = evidenceIndex >= 0 ? evidenceEvents[evidenceIndex] : null;
+  const moveEvidence = (delta: number) => {
+    const next = evidenceEvents[evidenceIndex + delta];
+    if (next?.id) setEvidenceId(next.id);
+  };
 
   return (
     <div className="page report-page">
@@ -268,7 +335,6 @@ export function ReportPage() {
 
       <header className="page-head report-head">
         <div>
-          <p className="eyebrow">报告与人工复核</p>
           <h1>{report?.title || session?.task_title || "会话报告"}</h1>
           <div className="report-head__meta">
             {session ? (
@@ -301,22 +367,18 @@ export function ReportPage() {
             </span>
           </div>
         </div>
-        <div className="report-head__actions">
-          <Link className="btn" to={workspaceLink}>
-            <Icon name="arrowLeft" size={18} />
-            返回会话
-          </Link>
-          {report ? (
+        {report ? (
+          <div className="report-head__actions">
             <a
               className="btn btn--primary"
               href={api.reportMdUrl(id)}
               download={`report-${id}.md`}
             >
               <Icon name="download" size={18} />
-              下载 .md
+              下载报告
             </a>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
       </header>
 
       {sessionError ? (
@@ -328,55 +390,64 @@ export function ReportPage() {
       <div className="report-layout">
         <div className="report-main">
           <section className="card report-summary" aria-labelledby="report-summary-title">
-            <div className="section-head">
+            <div className="section-head report-section-head">
               <h2 id="report-summary-title">报告摘要与统计</h2>
-              {report ? (
-                <a
-                  className="btn btn--ghost btn--sm"
-                  href={api.reportMdUrl(id)}
-                  download={`report-${id}.md`}
-                >
-                  <Icon name="download" size={16} />
-                  report.md
-                </a>
-              ) : null}
+              <button
+                type="button"
+                className="md-section__toggle"
+                aria-expanded={!summaryCollapsed}
+                aria-controls="report-summary-body"
+                aria-label={`${summaryCollapsed ? "展开" : "收起"}章节：报告摘要与统计`}
+                title={summaryCollapsed ? "展开：报告摘要与统计" : "收起：报告摘要与统计"}
+                onClick={() => setSummaryCollapsed((value) => !value)}
+              >
+                <Icon name="chevron" size={15} aria-hidden="true" />
+                <span>{summaryCollapsed ? "展开" : "收起"}</span>
+              </button>
             </div>
-            <div className="stat-grid">
-              {statItems.map((item) => (
-                <div className="stat-card" key={item.label}>
-                  <strong>{item.value}</strong>
-                  <span>{item.label}</span>
-                </div>
-              ))}
-            </div>
-            <div className="finding-block">
-              <h3>发现（{findings.length}）</h3>
-              {findings.length ? (
-                <ol className="finding-list">
-                  {findings.map((finding, index) => (
-                    <li key={`${index}-${finding.slice(0, 24)}`}>
-                      <span className="finding-list__index">{index + 1}</span>
-                      <p>{finding}</p>
-                    </li>
-                  ))}
-                </ol>
-              ) : (
-                <p className="muted">
-                  报告未列出发现。可在下方正文查看执行摘要、时间线与限制说明。
-                </p>
-              )}
+            <div id="report-summary-body" className="report-summary__body" hidden={summaryCollapsed}>
+              <div className="stat-grid">
+                {statItems.map((item) => (
+                  <div className="stat-card" key={item.label}>
+                    <strong>{item.value}</strong>
+                    <span>{item.label}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="finding-block">
+                <h3>发现（{findings.length}）</h3>
+                {findings.length ? (
+                  <ol className="finding-list">
+                    {findings.map((finding, index) => (
+                      <li key={`${index}-${finding.slice(0, 24)}`}>
+                        <span className="finding-list__index">{index + 1}</span>
+                        <p>
+                          <EvidenceLinkedText
+                            text={finding}
+                            onEvidence={openEvidence}
+                          />
+                        </p>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="muted">报告未列出发现，可查看下方正文。</p>
+                )}
+              </div>
             </div>
           </section>
 
           <section className="card report-body" aria-labelledby="report-body-title">
             <div className="section-head">
               <h2 id="report-body-title">报告正文</h2>
-              <span className="muted">Markdown 安全渲染 · 所有摘要已脱敏</span>
             </div>
             {reportError ? (
               <ErrorBlock message={reportError} onRetry={() => void load()} />
             ) : report ? (
-              <Markdown source={report.markdown ?? ""} />
+              <Markdown
+                source={report.markdown ?? ""}
+                onEvidence={openEvidence}
+              />
             ) : null}
           </section>
         </div>
@@ -384,9 +455,7 @@ export function ReportPage() {
         <aside className="report-side">
           <section className="card review-card" aria-labelledby="review-title">
             <h2 id="review-title">人工复核</h2>
-            <p className="card__sub">
-              复核结论（状态、备注、标签）保存在会话元数据中；与报告正文分离，可随时更新。
-            </p>
+            <p className="card__sub">复核结论独立保存，可随时更新。</p>
             <fieldset className="field field--fieldset review-status-group">
               <legend className="field__label">复核状态</legend>
               <div className="review-status-options">
@@ -453,7 +522,6 @@ export function ReportPage() {
                 placeholder="confirmed, auth, high-priority"
                 disabled={!session || savingReview}
               />
-              <p className="field__hint">保存时解析为标签数组。</p>
             </div>
             {review.tags?.length ? (
               <div className="chips chips--tight">
@@ -483,15 +551,8 @@ export function ReportPage() {
 
           <section className="card ask-card" aria-labelledby="ask-title">
             <h2 id="ask-title">向报告提问</h2>
-            <p className="card__sub">
-              只读问答：基于本会话的报告与记录回答，不会调用工具或向目标发起请求。
-            </p>
+            <p className="card__sub">只读问答，仅依据本会话的报告与记录回答。</p>
             <div className="ask-list" aria-live="polite">
-              {asks.length === 0 ? (
-                <p className="muted">
-                  例如：「总结最高优先级的发现」「这些发现有哪些证据支持？」
-                </p>
-              ) : null}
               {asks.map((item) => (
                 <div className="ask-item" key={item.id}>
                   <div className="ask-item__q">
@@ -575,6 +636,131 @@ export function ReportPage() {
           </section>
         </aside>
       </div>
+
+      <Modal
+        open={evidenceId !== null}
+        title={`证据回放 #${evidenceId ?? ""}`}
+        subtitle={
+          evidenceEvent
+            ? `${formatDateTime(evidenceEvent.ts)} · ${evidenceEvent.event}${
+                evidenceEvent.tool
+                  ? ` · ${toolDisplayName(evidenceEvent.tool)}`
+                  : ""
+              }`
+            : "当前会话事件"
+        }
+        onClose={() => setEvidenceId(null)}
+        size="lg"
+        className="evidence-modal"
+        footer={
+          <>
+            <span className="evidence-footcount">
+              {evidenceEvent
+                ? `事件 ${evidenceIndex + 1} / ${evidenceEvents.length}`
+                : "未找到对应事件"}
+            </span>
+            <div className="evidence-footactions">
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                disabled={evidenceIndex <= 0}
+                onClick={() => moveEvidence(-1)}
+              >
+                上一条
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                disabled={
+                  evidenceIndex < 0 ||
+                  evidenceIndex >= evidenceEvents.length - 1
+                }
+                onClick={() => moveEvidence(1)}
+              >
+                下一条
+              </button>
+              <Link className="btn btn--sm" to={workspaceLink}>
+                返回会话
+              </Link>
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={() => setEvidenceId(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </>
+        }
+      >
+        {evidenceEvent ? (
+          <div className="evidence-replay">
+            <div className="evidence-meta-grid">
+              <div>
+                <span>事件编号</span>
+                <strong>#{evidenceEvent.id}</strong>
+              </div>
+              <div>
+                <span>事件类型</span>
+                <strong>{evidenceEvent.event}</strong>
+              </div>
+              <div>
+                <span>来源</span>
+                <strong>{evidenceEvent.agent || "—"}</strong>
+              </div>
+              <div>
+                <span>工具</span>
+                <strong>
+                  {evidenceEvent.tool
+                    ? toolDisplayName(evidenceEvent.tool)
+                    : "—"}
+                </strong>
+              </div>
+              <div>
+                <span>耗时</span>
+                <strong>
+                  {evidenceEvent.duration_ms != null
+                    ? `${evidenceEvent.duration_ms} ms`
+                    : "—"}
+                </strong>
+              </div>
+              <div>
+                <span>Token（输入 / 输出）</span>
+                <strong>
+                  {evidenceEvent.prompt_tokens == null &&
+                  evidenceEvent.completion_tokens == null
+                    ? "—"
+                    : `${evidenceEvent.prompt_tokens ?? 0} / ${
+                        evidenceEvent.completion_tokens ?? 0
+                      }`}
+                </strong>
+              </div>
+            </div>
+            <section className="evidence-section">
+              <h3>调用参数</h3>
+              <pre className="evidence-payload">
+                {prettyEvidencePayload(evidenceEvent.args_summary)}
+              </pre>
+            </section>
+            <section className="evidence-section">
+              <h3>结果与输出</h3>
+              <pre className="evidence-payload">
+                {prettyEvidencePayload(evidenceEvent.result_summary)}
+              </pre>
+            </section>
+            <details className="evidence-raw">
+              <summary>原始事件 JSON</summary>
+              <pre className="evidence-payload">
+                {JSON.stringify(evidenceEvent, null, 2)}
+              </pre>
+            </details>
+          </div>
+        ) : (
+          <Feedback kind="info">
+            当前会话事件列表中没有找到证据 #{evidenceId}；它可能来自已删除的历史记录。
+          </Feedback>
+        )}
+      </Modal>
     </div>
   );
 }

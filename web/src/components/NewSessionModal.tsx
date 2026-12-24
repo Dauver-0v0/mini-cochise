@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   api,
   type McpServer,
@@ -106,68 +113,85 @@ export function NewSessionModal({
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [selectedTools, setSelectedTools] = useState<string[]>([]);
 
+  /* Only the latest open request may populate the options lists (a slow
+     response from a previous open must not overwrite a fresh form). */
+  const optionsSeqRef = useRef(0);
   const loadOptions = useCallback(async () => {
+    const seq = optionsSeqRef.current + 1;
+    optionsSeqRef.current = seq;
     setOptionsLoading(true);
     setOptionsError("");
-    const problems: string[] = [];
-    let nextSkills: Skill[] = [];
-    let nextExtensions: ExtensionOption[] = [];
+    let skillsError = "";
+    let toolsError = "";
 
-    try {
-      const response = await api.listSkills();
-      nextSkills = (response.skills ?? []).filter((skill) => skill.enabled);
-    } catch (reason) {
-      problems.push(errorMessage(reason, "读取技能列表失败"));
-    }
+    const skillsPromise = api.listSkills().then(
+      (response) =>
+        (response.skills ?? []).filter((skill) => skill.enabled) as Skill[],
+      (reason: unknown) => {
+        skillsError = errorMessage(reason, "读取技能列表失败");
+        return [] as Skill[];
+      },
+    );
 
-    let servers: McpServer[] = [];
-    try {
-      const response = await api.getToolsWithExternal();
-      const plugins = response.groups?.plugins ?? response.external_tools ?? [];
-      const seen = new Set<string>();
-      for (const plugin of plugins) {
-        if (!plugin.enabled) continue;
-        const name = (plugin.name || plugin.id || "").trim();
-        if (!name || seen.has(name)) continue;
-        seen.add(name);
-        nextExtensions.push({
-          id: name,
-          kind: "plugin",
-          label: plugin.name || name,
-          detail: plugin.repo_url || plugin.id,
-        });
-      }
-      if (Array.isArray(response.groups?.mcp)) {
-        servers = response.groups.mcp;
-      } else {
-        // Compatibility: older /api/tools without groups.mcp.
-        servers = await api
-          .listMcpServers()
-          .then((value) => value.servers ?? [])
-          .catch(() => [] as McpServer[]);
-      }
-    } catch (reason) {
-      problems.push(errorMessage(reason, "读取工具列表失败"));
-    }
+    const toolsPromise: Promise<ExtensionOption[]> = api
+      .getToolsWithExternal()
+      .then(async (response) => {
+        const extensions: ExtensionOption[] = [];
+        const seen = new Set<string>();
+        const plugins = response.groups?.plugins ?? response.external_tools ?? [];
+        for (const plugin of plugins) {
+          if (!plugin.enabled) continue;
+          const name = (plugin.name || plugin.id || "").trim();
+          if (!name || seen.has(name)) continue;
+          seen.add(name);
+          extensions.push({
+            id: name,
+            kind: "plugin",
+            label: plugin.name || name,
+            detail: plugin.repo_url || plugin.id,
+          });
+        }
+        let servers: McpServer[] = [];
+        if (Array.isArray(response.groups?.mcp)) {
+          servers = response.groups.mcp;
+        } else {
+          // Compatibility: older /api/tools without groups.mcp.
+          servers = await api
+            .listMcpServers()
+            .then((value) => value.servers ?? [])
+            .catch(() => [] as McpServer[]);
+        }
+        const toolIds = new Set(extensions.map((item) => item.id));
+        for (const server of servers) {
+          if (!server.enabled) continue;
+          for (const tool of server.tools ?? []) {
+            if (!tool.name) continue;
+            const id = mcpToolFullName(server.id, tool.name);
+            if (toolIds.has(id)) continue;
+            toolIds.add(id);
+            extensions.push({
+              id,
+              kind: "mcp",
+              label: `${server.name} · ${tool.name}`,
+              detail: tool.description || id,
+            });
+          }
+        }
+        return extensions;
+      })
+      .catch((reason: unknown) => {
+        toolsError = errorMessage(reason, "读取工具列表失败");
+        return [] as ExtensionOption[];
+      });
 
-    for (const server of servers) {
-      if (!server.enabled) continue;
-      for (const tool of server.tools ?? []) {
-        if (!tool.name) continue;
-        const id = mcpToolFullName(server.id, tool.name);
-        if (nextExtensions.some((item) => item.id === id)) continue;
-        nextExtensions.push({
-          id,
-          kind: "mcp",
-          label: `${server.name} · ${tool.name}`,
-          detail: tool.description || id,
-        });
-      }
-    }
-
+    const [nextSkills, nextExtensions] = await Promise.all([
+      skillsPromise,
+      toolsPromise,
+    ]);
+    if (optionsSeqRef.current !== seq) return;
     setSkills(nextSkills);
     setExtensions(nextExtensions);
-    setOptionsError(problems.join("；"));
+    setOptionsError([skillsError, toolsError].filter(Boolean).join("；"));
     setOptionsLoading(false);
   }, []);
 
@@ -406,7 +430,12 @@ export function NewSessionModal({
               );
             })}
           </div>
-          <p className="field__hint">{meta.hint} 创建后不可修改。</p>
+          <p className="field__hint">
+            {meta.hint}{" "}
+            {permission === "qa"
+              ? "仅问答为只读会话，创建后不可切换权限。"
+              : "创建后可在会话中随时切换沙箱 / 完全权限。"}
+          </p>
           {permission === "full" ? (
             <p className="permission-note permission-note--warn" role="note">
               <Icon name="alert" size={16} />

@@ -1,4 +1,8 @@
-import { useEffect, useState } from "react";
+import {
+  useEffect,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   api,
   type MemoryItem,
@@ -96,12 +100,34 @@ export function ProjectSettingsModal({
   }, [open, project.id]);
 
   useEffect(() => {
-    if (open) setMemory(project.memory ?? []);
+    if (!open) return;
+    setMemory((previous) => {
+      const next = project.memory ?? [];
+      return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+    });
   }, [open, project.memory]);
 
   const update = <K extends keyof ProjectForm>(key: K, value: ProjectForm[K]) => {
     setForm((previous) => ({ ...previous, [key]: value }));
     setSaved("");
+  };
+
+  /* ←/→/Home/End tab switching, matching the other tablists in the app. */
+  const handleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % TABS.length;
+    else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + TABS.length) % TABS.length;
+    } else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const next = TABS[nextIndex];
+    setTab(next.id);
+    document.getElementById(`project-tab-${next.id}`)?.focus();
   };
 
   const handleSave = async () => {
@@ -234,11 +260,13 @@ export function ProjectSettingsModal({
       title="项目设置"
       subtitle={project.name}
       size="lg"
-      onClose={onClose}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
       footer={footer}
     >
       <div className="tabs" role="tablist" aria-label="项目设置分区">
-        {TABS.map((item) => (
+        {TABS.map((item, index) => (
           <button
             key={item.id}
             type="button"
@@ -246,8 +274,10 @@ export function ProjectSettingsModal({
             id={`project-tab-${item.id}`}
             aria-selected={tab === item.id}
             aria-controls={`project-panel-${item.id}`}
+            tabIndex={tab === item.id ? 0 : -1}
             className={`tab${tab === item.id ? " is-active" : ""}`}
             onClick={() => setTab(item.id)}
+            onKeyDown={(event) => handleTabKeyDown(event, index)}
           >
             {item.label}
           </button>

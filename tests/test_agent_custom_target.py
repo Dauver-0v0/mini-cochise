@@ -32,7 +32,15 @@ def test_custom_target_task_builds_scope_and_filters_proof(tmp_path):
     assert task.target.web_port == 8080
     assert task.target.base_url == "http://192.168.132.11:8080"
     assert "192.168.132.11:8080" in task.scope
-    assert task.allowed_tools == ["run_shell", "http_request"]
+    assert task.allowed_tools == [
+        "run_shell",
+        "http_request",
+        "search_github_plugins",
+        "request_plugin_install",
+        "pivot_open",
+        "pivot_close",
+        "pivot_status",
+    ]
     assert task.max_steps == 4
     assert task.verifier.type == "behavior"
     assert task.category == "custom-red-team"

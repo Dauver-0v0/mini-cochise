@@ -2,8 +2,10 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
 } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
@@ -63,6 +65,8 @@ export function HistoryPage() {
   const [sessionQuery, setSessionQuery] = useState("");
   const [factQuery, setFactQuery] = useState("");
   const [factInput, setFactInput] = useState("");
+  /* Files JSON is only serialized after the disclosure is opened. */
+  const [filesOpen, setFilesOpen] = useState(false);
 
   const setTab = (next: TabId) => {
     const params = new URLSearchParams(searchParams);
@@ -71,25 +75,38 @@ export function HistoryPage() {
     setSearchParams(params);
   };
 
+  /* Tab switches and knowledge searches can overlap; only the newest request
+     is allowed to update the shared loading/error state and its own tab data. */
+  const loadSeqRef = useRef(0);
   const load = useCallback(async () => {
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
+    const isCurrent = () => loadSeqRef.current === seq;
     setLoading(true);
     setError("");
     try {
       if (tab === "sessions") {
         const response = await api.listSessions();
+        if (!isCurrent()) return;
         setSessions(response.sessions ?? []);
       } else if (tab === "records") {
-        setRecords(await api.getRecords());
+        const response = await api.getRecords();
+        if (!isCurrent()) return;
+        setRecords(response);
       } else if (tab === "failures") {
         const response = await api.getFailures();
+        if (!isCurrent()) return;
         setFailures(response.failures ?? []);
       } else {
-        setKnowledge(await api.getKnowledge(factQuery));
+        const response = await api.getKnowledge(factQuery);
+        if (!isCurrent()) return;
+        setKnowledge(response);
       }
     } catch (reason) {
+      if (!isCurrent()) return;
       setError(errorMessage(reason, "加载历史记录失败"));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [tab, factQuery]);
 
@@ -120,15 +137,29 @@ export function HistoryPage() {
     setFactQuery(factInput.trim());
   };
 
+  /* Same ←/→/Home/End tab keyboard contract as the Tools tabs. */
+  const handleTabKeyDown = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % TABS.length;
+    else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + TABS.length) % TABS.length;
+    } else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const next = TABS[nextIndex];
+    setTab(next.id);
+    document.getElementById(`history-tab-${next.id}`)?.focus();
+  };
+
   return (
     <div className="page history-page">
       <header className="page-head">
         <div>
-          <p className="eyebrow">数据 · History</p>
           <h1>历史记录</h1>
-          <p className="page-sub">
-            会话历史、运行档案、失败记录与知识仓库。旧数据接口继续保留，统一在这里大字展示与检索。
-          </p>
         </div>
         <div className="page-head__actions">
           <button
@@ -144,7 +175,7 @@ export function HistoryPage() {
       </header>
 
       <div className="tabs" role="tablist" aria-label="历史记录分区">
-        {TABS.map((item) => (
+        {TABS.map((item, index) => (
           <button
             key={item.id}
             type="button"
@@ -152,8 +183,10 @@ export function HistoryPage() {
             id={`history-tab-${item.id}`}
             aria-selected={tab === item.id}
             aria-controls="history-panel"
+            tabIndex={tab === item.id ? 0 : -1}
             className={`tab${tab === item.id ? " is-active" : ""}`}
             onClick={() => setTab(item.id)}
+            onKeyDown={(event) => handleTabKeyDown(event, index)}
           >
             <Icon name={item.icon} size={18} />
             {item.label}
@@ -174,9 +207,11 @@ export function HistoryPage() {
         ) : tab === "sessions" ? (
           <>
             <div className="section-head">
-              <h2>
-                会话历史 <span className="count">{sessions.length}</span>
-              </h2>
+              <p className="result-count">
+                {sessionQuery.trim()
+                  ? `匹配 ${filteredSessions.length} / ${sessions.length} 条会话`
+                  : `共 ${sessions.length} 条会话`}
+              </p>
               <div className="search-box">
                 <Icon name="search" size={18} />
                 <input
@@ -264,14 +299,11 @@ export function HistoryPage() {
         ) : tab === "records" ? (
           <>
             <div className="section-head">
-              <h2>
-                运行档案
-                {records ? (
-                  <span className="count">
-                    {(records.sessions?.length ?? 0) + (records.traces?.length ?? 0)}
-                  </span>
-                ) : null}
-              </h2>
+              <p className="result-count">
+                共{" "}
+                {(records?.sessions?.length ?? 0) + (records?.traces?.length ?? 0)}{" "}
+                条运行记录
+              </p>
               <a
                 className="btn btn--primary"
                 href={api.recordsExportUrl}
@@ -291,71 +323,91 @@ export function HistoryPage() {
               />
             ) : (
               <>
-                <h3 className="subhead">
-                  历史会话记录 <span className="count">{records.sessions?.length ?? 0}</span>
-                </h3>
-                <ul className="history-list">
-                  {(records.sessions ?? []).map((record) => (
-                    <li key={`session-${record.id}`} className="history-card">
-                      <div className="history-card__main">
-                        <div className="history-card__title">
-                          <h3>
-                            {record.task_id} / {record.status}
-                          </h3>
-                          <span
-                            className={`pill pill--${recordTone(record)}`}
-                          >
-                            {record.success ? "成功" : "未通过"}
-                          </span>
-                          {record.mode ? <span className="pill">{record.mode}</span> : null}
-                          <span className="pill pill--accent">SESSION</span>
-                        </div>
-                        <p className="history-card__summary">
-                          {record.final_result || record.stop_reason || "暂无结果摘要"}
-                        </p>
-                        <div className="history-card__meta">
-                          <span>{record.event_count} 事件</span>
-                          <span>JSONL <code>{record.jsonl_path || "—"}</code></span>
-                          {record.created_at ? (
-                            <span>{formatDateTime(record.created_at)}</span>
-                          ) : null}
-                        </div>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-                <h3 className="subhead">
-                  运行轨迹 <span className="count">{records.traces?.length ?? 0}</span>
-                </h3>
-                <ul className="history-list">
-                  {(records.traces ?? []).map((record) => (
-                    <li key={`trace-${record.id}`} className="history-card">
-                      <div className="history-card__main">
-                        <div className="history-card__title">
-                          <h3>
-                            {record.task_id} / {record.system || "run"}
-                          </h3>
-                          <span className={`pill pill--${recordTone(record)}`}>
-                            {stopReasonLabel(record.stop_reason) ||
-                              (record.success ? "成功" : "失败")}
-                          </span>
-                          <span className="pill pill--accent">{record.kind}</span>
-                        </div>
-                        <p className="history-card__summary">
-                          {record.final_result || "暂无结果摘要"}
-                        </p>
-                        <div className="history-card__meta">
-                          <span>{record.event_count} 事件</span>
-                          <span>JSONL <code>{record.jsonl_path || "—"}</code></span>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                {(records.sessions?.length ?? 0) > 0 ? (
+                  <>
+                    <h3 className="subhead">
+                      历史会话记录 <span className="count">{records.sessions?.length ?? 0}</span>
+                    </h3>
+                    <ul className="history-list">
+                      {(records.sessions ?? []).map((record) => (
+                        <li key={`session-${record.id}`} className="history-card">
+                          <div className="history-card__main">
+                            <div className="history-card__title">
+                              <h3>
+                                {record.task_id} / {record.status}
+                              </h3>
+                              <span
+                                className={`pill pill--${recordTone(record)}`}
+                              >
+                                {record.success ? "成功" : "未通过"}
+                              </span>
+                              {record.mode ? (
+                                <span className="pill">
+                                  {record.mode === "live"
+                                    ? "实时检测"
+                                    : record.mode === "mock"
+                                      ? "模拟演示"
+                                      : record.mode}
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="history-card__summary">
+                              {record.final_result || record.stop_reason || "暂无结果摘要"}
+                            </p>
+                            <div className="history-card__meta">
+                              <span>{record.event_count} 事件</span>
+                              <span>JSONL <code>{record.jsonl_path || "—"}</code></span>
+                              {record.created_at ? (
+                                <span>{formatDateTime(record.created_at)}</span>
+                              ) : null}
+                            </div>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                ) : null}
+                {(records.traces?.length ?? 0) > 0 ? (
+                  <>
+                    <h3 className="subhead">
+                      运行轨迹 <span className="count">{records.traces?.length ?? 0}</span>
+                    </h3>
+                    <ul className="history-list">
+                      {(records.traces ?? []).map((record) => (
+                        <li key={`trace-${record.id}`} className="history-card">
+                          <div className="history-card__main">
+                            <div className="history-card__title">
+                              <h3>
+                                {record.task_id} / {record.system || "run"}
+                              </h3>
+                              <span className={`pill pill--${recordTone(record)}`}>
+                                {stopReasonLabel(record.stop_reason) ||
+                                  (record.success ? "成功" : "失败")}
+                              </span>
+                              <span className="pill pill--accent">{record.kind}</span>
+                            </div>
+                            <p className="history-card__summary">
+                              {record.final_result || "暂无结果摘要"}
+                            </p>
+                            <div className="history-card__meta">
+                              <span>{record.event_count} 事件</span>
+                              <span>JSONL <code>{record.jsonl_path || "—"}</code></span>
+                            </div>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                ) : null}
                 {(records.files?.length ?? 0) > 0 ? (
-                  <details className="edge-list">
+                  <details
+                    className="edge-list"
+                    onToggle={(event) => setFilesOpen(event.currentTarget.open)}
+                  >
                     <summary>附件文件（{records.files.length}）</summary>
-                    <pre>{JSON.stringify(records.files, null, 2)}</pre>
+                    {filesOpen ? (
+                      <pre>{JSON.stringify(records.files, null, 2)}</pre>
+                    ) : null}
                   </details>
                 ) : null}
               </>
@@ -364,15 +416,13 @@ export function HistoryPage() {
         ) : tab === "failures" ? (
           <>
             <div className="section-head">
-              <h2>
-                失败记录 <span className="count">{failures.length}</span>
-              </h2>
+              <p className="result-count">共 {failures.length} 条失败记录</p>
             </div>
             {failures.length === 0 ? (
               <EmptyBlock
                 icon="alert"
                 title="暂无失败记录"
-                detail="运行失败或异常中止的会话会汇总在这里，并可打开原始日志回放。"
+                detail="运行失败或异常中止的会话会汇总在这里。"
               />
             ) : (
               <ul className="history-list">
@@ -423,10 +473,11 @@ export function HistoryPage() {
         ) : (
           <>
             <div className="section-head">
-              <h2>
-                知识仓库
-                {knowledge ? <span className="count">{knowledge.total}</span> : null}
-              </h2>
+              <p className="result-count">
+                {knowledge
+                  ? `${factQuery ? "找到" : "共"} ${knowledge.total} 条知识`
+                  : ""}
+              </p>
               <form className="search-form" onSubmit={submitFacts}>
                 <label className="sr-only" htmlFor="knowledge-query">
                   搜索知识仓库
@@ -486,17 +537,17 @@ export function HistoryPage() {
                     <div className="fact-card__head">
                       <span className="pill pill--accent">{fact.type || "fact"}</span>
                       <span className="pill">
-                        confidence {Number(fact.confidence ?? 0).toFixed(2)}
+                        置信度 {Number(fact.confidence ?? 0).toFixed(2)}
                       </span>
                       <span className="muted">
-                        {fact.source || "未知来源"} · evidence{" "}
+                        {fact.source || "未知来源"} · 证据{" "}
                         <code>{fact.evidence_event || "—"}</code>
                       </span>
                     </div>
                     <p className="fact-card__value">{fact.value}</p>
                     <div className="fact-card__meta">
-                      <span>task {fact.task_id || "—"}</span>
-                      <span>run {fact.run_id || "—"}</span>
+                      <span>任务 {fact.task_id || "—"}</span>
+                      <span>运行 {fact.run_id || "—"}</span>
                       {(fact.tags ?? []).map((tag) => (
                         <span className="chip" key={tag}>
                           {tag}

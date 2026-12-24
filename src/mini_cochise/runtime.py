@@ -45,6 +45,24 @@ PROXY_PORT = 3128
 PROXY_ENV = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_MAX_IMAGE_CHARS = 300
+_MAX_NAME_CHARS = 128
+
+
+def _clean_image(value: object, *, default: str = "") -> str:
+    """Return a safe docker image reference or ``default`` when invalid."""
+
+    text = str(value or "").strip()
+    if text and len(text) <= _MAX_IMAGE_CHARS and _IMAGE_RE.fullmatch(text):
+        return text
+    return default
+
+
+def _valid_network_name(value: object) -> bool:
+    text = str(value or "")
+    return bool(text) and len(text) <= _MAX_NAME_CHARS and bool(_NAME_RE.fullmatch(text))
 
 
 class SessionRuntimeError(RuntimeError):
@@ -201,14 +219,23 @@ class SessionRuntime:
         self.runner = runner or SubprocessRunner()
         self.attacker_container = attacker_container
         self.attacker_workspace = Path(attacker_workspace)
-        self.image = image
+        if image is not None and str(image).strip() and not _clean_image(image):
+            raise ValueError("invalid attacker image reference")
+        if proxy_image is not None and str(proxy_image).strip() and not _clean_image(proxy_image):
+            raise ValueError("invalid egress proxy image reference")
+        self.image = _clean_image(image) or None
         self.proxy_image = (
-            proxy_image
-            or os.environ.get("MINI_COCHISE_EGRESS_PROXY_IMAGE", "").strip()
+            _clean_image(proxy_image)
+            or _clean_image(os.environ.get("MINI_COCHISE_EGRESS_PROXY_IMAGE"))
             or DEFAULT_PROXY_IMAGE
         )
-        self.proxy_port = int(proxy_port)
+        proxy_port = int(proxy_port)
+        if not 1 <= proxy_port <= 65535:
+            raise ValueError("proxy_port must be between 1 and 65535")
+        self.proxy_port = proxy_port
         self._handles: dict[str, RuntimeHandle] = {}
+        self._starting: set[str] = set()
+        self._starting_slugs: set[str] = set()
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ helpers
@@ -304,12 +331,67 @@ class SessionRuntime:
         proxy_container = f"mc-proxy-{slug}"
         container_name = f"mc-attacker-{slug}"
 
+        explicit_image = ""
+        if image is not None:
+            explicit_image = _clean_image(image)
+            if not explicit_image and str(image).strip():
+                raise SessionRuntimeError("invalid attacker image reference")
+        explicit_proxy_image = ""
+        if proxy_image is not None:
+            explicit_proxy_image = _clean_image(proxy_image)
+            if not explicit_proxy_image and str(proxy_image).strip():
+                raise SessionRuntimeError("invalid egress proxy image reference")
+        explicit_egress = str(egress_network or "").strip()
+        if explicit_egress and not _valid_network_name(explicit_egress):
+            raise SessionRuntimeError("invalid egress network name")
+
         with self._lock:
-            if session_id in self._handles:
+            if session_id in self._handles or session_id in self._starting:
                 raise SessionRuntimeError(
                     f"session runtime already started: {session_id}"
                 )
+            # Distinct session ids must never share container/network names;
+            # otherwise start() would rm -f another live session's containers.
+            if slug in self._starting_slugs or any(
+                handle.slug == slug for handle in self._handles.values()
+            ):
+                raise SessionRuntimeError(
+                    f"session runtime name collision for slug: {slug}"
+                )
+            self._starting.add(session_id)
+            self._starting_slugs.add(slug)
+        try:
+            return self._start_registered(
+                session_id=session_id,
+                slug=slug,
+                network=network,
+                proxy_container=proxy_container,
+                container_name=container_name,
+                task=task,
+                workspace_dir=workspace_dir,
+                explicit_image=explicit_image,
+                explicit_proxy_image=explicit_proxy_image,
+                explicit_egress=explicit_egress,
+            )
+        finally:
+            with self._lock:
+                self._starting.discard(session_id)
+                self._starting_slugs.discard(slug)
 
+    def _start_registered(
+        self,
+        *,
+        session_id: str,
+        slug: str,
+        network: str,
+        proxy_container: str,
+        container_name: str,
+        task: Any,
+        workspace_dir: Path | str | None,
+        explicit_image: str,
+        explicit_proxy_image: str,
+        explicit_egress: str,
+    ) -> RuntimeHandle:
         if workspace_dir is None:
             workspace = session_workspace(self.attacker_workspace, session_id)
         else:
@@ -319,14 +401,14 @@ class SessionRuntime:
         except OSError as exc:
             raise SessionRuntimeError(f"cannot create session workspace: {exc}") from exc
 
-        attacker_image = image or self._detect_attacker_image()
+        attacker_image = explicit_image or self._detect_attacker_image()
         effective_proxy_image = (
-            proxy_image
-            or os.environ.get("MINI_COCHISE_EGRESS_PROXY_IMAGE", "").strip()
-            or self.proxy_image
+            explicit_proxy_image
+            or _clean_image(os.environ.get("MINI_COCHISE_EGRESS_PROXY_IMAGE"))
+            or _clean_image(self.proxy_image)
             or DEFAULT_PROXY_IMAGE
         )
-        egress = (egress_network or "").strip() or self._detect_egress_network()
+        egress = explicit_egress or self._detect_egress_network()
         entries = allowlist_for_task(task)
         allow = allow_json(entries)
         proxy_url = f"http://{PROXY_ALIAS}:{self.proxy_port}"
@@ -361,6 +443,10 @@ class SessionRuntime:
                     network,
                     "--network-alias",
                     PROXY_ALIAS,
+                    "--cap-drop",
+                    "ALL",
+                    "--security-opt",
+                    "no-new-privileges",
                     "-e",
                     f"ALLOW_JSON={allow}",
                     effective_proxy_image,

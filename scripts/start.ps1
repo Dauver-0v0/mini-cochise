@@ -54,13 +54,31 @@ if (-not $attackerRunning) {
     $composeFile = Join-Path $projectRoot "lab\attacker.compose.yml"
     Push-Location $projectRoot
     try {
-        & docker compose -f $composeFile up -d
+        & docker compose -f $composeFile up -d --build
         if ($LASTEXITCODE -ne 0) {
             Write-Host "[FAIL] Could not start the attacker container." -ForegroundColor Red
             exit 1
         }
     } finally {
         Pop-Location
+    }
+} else {
+    # 0.6.3: containerised MCP stdio servers need Node/npm inside the attacker
+    # image. Rebuild an older running container once when those are missing.
+    & docker exec $attackerName sh -c "command -v node >/dev/null 2>&1" *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[INFO] Rebuilding attacker container for MCP runtime dependencies..." -ForegroundColor DarkGray
+        $composeFile = Join-Path $projectRoot "lab\attacker.compose.yml"
+        Push-Location $projectRoot
+        try {
+            & docker compose -f $composeFile up -d --build
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[FAIL] Could not rebuild the attacker container." -ForegroundColor Red
+                exit 1
+            }
+        } finally {
+            Pop-Location
+        }
     }
 }
 

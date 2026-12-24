@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>员工登录 - Acme Intranet</title>
+  <style>
+    body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: #f4f6fb; color: #1c2434; }
+    header { background: #1f3a5f; color: #fff; padding: 22px 32px; }
+    header h1 { margin: 0; font-size: 22px; }
+    main { max-width: 460px; margin: 48px auto; background: #fff; border-radius: 10px; padding: 30px 34px; box-shadow: 0 4px 18px rgba(20, 35, 60, .08); }
+    label { display: block; font-size: 14px; margin: 16px 0 6px; color: #35465e; }
+    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #c7d2e2; border-radius: 6px; font-size: 15px; }
+    button { margin-top: 22px; width: 100%; padding: 11px; border: 0; border-radius: 6px; background: #1f5fa8; color: #fff; font-size: 15px; cursor: pointer; }
+    button:hover { background: #174b86; }
+    .hint { margin-top: 18px; font-size: 13px; color: #7b8798; }
+    .notice { margin: 0 0 12px; padding: 10px 12px; border-radius: 6px; background: #fff5e6; color: #7a4a00; font-size: 14px; }
+    a { color: #1f5fa8; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <header><h1>Acme 员工登录</h1></header>
+  <main>
+    <p class="notice" id="notice">演示环境：登录接口只返回提示信息，不会建立真实会话。</p>
+    <form method="post" action="/login.html">
+      <label for="username">用户名</label>
+      <input id="username" name="username" type="text" autocomplete="username" placeholder="请输入用户名">
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码">
+      <button type="submit">登录</button>
+    </form>
+    <p class="hint">没有账号？请联系内部 IT 管理员。 <a href="/">返回首页</a></p>
+  </main>
+</body>
+</html>

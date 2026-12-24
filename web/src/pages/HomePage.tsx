@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
 } from "react";
@@ -78,7 +79,6 @@ function ProjectCard({
         </div>
       ) : null}
       <div className="project-card__meta">
-        <span>最近会话：{project.last_session_id ? shortId(project.last_session_id) : "暂无"}</span>
         <span>更新于 {formatDateTime(project.updated_at)}</span>
       </div>
       <div className="project-card__actions">
@@ -100,7 +100,7 @@ function ProjectCard({
           className="btn btn--ghost"
           onClick={() => onView(project)}
         >
-          查看
+          详情
         </button>
         <button
           type="button"
@@ -150,16 +150,23 @@ export function HomePage() {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
 
+  const listSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+
   const loadProjects = useCallback(async () => {
+    const seq = listSeqRef.current + 1;
+    listSeqRef.current = seq;
     setLoading(true);
     setError("");
     try {
       const response = await api.listProjects();
+      if (listSeqRef.current !== seq) return;
       setProjects(response.projects ?? []);
     } catch (reason) {
+      if (listSeqRef.current !== seq) return;
       setError(errorMessage(reason, "加载项目列表失败"));
     } finally {
-      setLoading(false);
+      if (listSeqRef.current === seq) setLoading(false);
     }
   }, []);
 
@@ -221,6 +228,8 @@ export function HomePage() {
   };
 
   const openDetail = async (project: Project) => {
+    const seq = detailSeqRef.current + 1;
+    detailSeqRef.current = seq;
     setDetailProject(project);
     setDetail(null);
     setDetailError("");
@@ -232,11 +241,14 @@ export function HomePage() {
           .listProjectSessions(project.id)
           .catch(() => ({ sessions: [] as SessionRecord[] })),
       ]);
+      /* Ignore a late response if another project detail was opened since. */
+      if (detailSeqRef.current !== seq) return;
       setDetail({ project: full, sessions: sessionsResponse.sessions });
     } catch (reason) {
+      if (detailSeqRef.current !== seq) return;
       setDetailError(errorMessage(reason, "读取项目详情失败"));
     } finally {
-      setDetailLoading(false);
+      if (detailSeqRef.current === seq) setDetailLoading(false);
     }
   };
 
@@ -265,11 +277,8 @@ export function HomePage() {
     <div className="page home-page">
       <header className="page-head">
         <div>
-          <p className="eyebrow">工作区 · Projects</p>
-          <h1>选择项目，开始一次检测</h1>
-          <p className="page-sub">
-            每个项目绑定目标、检测范围、指令与工具审批策略。会话、资产气泡图、报告与跨会话记忆都归档在项目里。
-          </p>
+          <h1>项目</h1>
+          <p className="page-sub">选择已有项目继续检测，或新建一个项目。</p>
         </div>
       </header>
 
@@ -279,7 +288,7 @@ export function HomePage() {
         <section className="home-projects" aria-labelledby="projects-title">
           <div className="section-head">
             <h2 id="projects-title">
-              历史项目 <span className="count">{projects.length}</span>
+              全部项目 <span className="count">{projects.length}</span>
             </h2>
             <div className="search-box">
               <Icon name="search" size={18} />
@@ -303,8 +312,8 @@ export function HomePage() {
               title={projects.length === 0 ? "还没有项目" : "没有匹配的项目"}
               detail={
                 projects.length === 0
-                  ? "在右侧填写项目名称、目标 URL 与检测范围，创建第一个项目后进入项目工作区。"
-                  : "换一个关键词，或清空搜索框查看全部项目。"
+                  ? "填写项目信息，创建后即可进入工作区开始检测。"
+                  : "换个关键词，或清空搜索查看全部项目。"
               }
             >
               {projects.length > 0 ? (
@@ -337,9 +346,7 @@ export function HomePage() {
         <aside className="home-create" aria-labelledby="create-title">
           <form className="card create-card" onSubmit={handleCreate} noValidate>
             <h2 id="create-title">新建项目</h2>
-            <p className="card__sub">
-              创建后会直接进入项目工作区；有目标的项目会以实时（live）模式启动检测。
-            </p>
+            <p className="card__sub">创建后将直接进入项目工作区。</p>
             <Field label="项目名称" htmlFor="project-name" required>
               <input
                 id="project-name"
@@ -354,7 +361,7 @@ export function HomePage() {
             <Field
               label="目标 URL"
               htmlFor="project-target"
-              hint="留空时新建会话遵循「设置 → 默认会话模式」（实时或模拟）；填写目标时固定为实时会话。"
+              hint="留空时遵循默认会话模式；填写后使用实时检测。"
             >
               <input
                 id="project-target"
@@ -364,7 +371,7 @@ export function HomePage() {
                 placeholder="http://192.168.1.10:8080/"
               />
             </Field>
-            <Field label="检测范围 scope" htmlFor="project-scope" hint="每行一个，例如 https://example.com 或 example.com:8080">
+            <Field label="检测范围" htmlFor="project-scope" hint="每行一个，例如 https://example.com 或 example.com:8080">
               <textarea
                 id="project-scope"
                 rows={3}
@@ -402,10 +409,8 @@ export function HomePage() {
                 }}
               />
               <span>
-                <strong>开启工具审批（沙箱模式）</strong>
-                <small>
-                  新项目默认值来自「设置 → 新项目默认开启工具审批」；沙箱会话执行确认列表中的工具（默认 run_shell）前，会在对话里请求允许 / 拒绝。
-                </small>
+                <strong>开启工具审批</strong>
+                <small>执行 run_shell 等需确认的工具前，会在对话中请求允许。</small>
               </span>
             </label>
             {formError ? (
@@ -420,7 +425,7 @@ export function HomePage() {
               aria-busy={creating}
             >
               <Icon name={creating ? "refresh" : "plus"} size={20} />
-              {creating ? "正在创建…" : "创建项目并进入工作区"}
+              {creating ? "正在创建…" : "创建并进入项目"}
             </button>
           </form>
         </aside>

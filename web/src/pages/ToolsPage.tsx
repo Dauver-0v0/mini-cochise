@@ -1,8 +1,8 @@
 import {
   useCallback,
   useEffect,
-  useId,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
@@ -11,49 +11,46 @@ import { useSearchParams } from "react-router-dom";
 import {
   api,
   type ExternalTool,
+  type McpImportResult,
+  type McpLogs,
   type McpServer,
-  type McpServerInput,
+  type McpToolInfo,
+  type McpToolPolicyPatch,
   type OnboardingJob,
   type Skill,
-  type SkillInput,
   type ToolInfo,
 } from "../api";
 import {
-  adapterLabel,
   agentToolId,
   agentToolKind,
   agentToolKindLabel,
   capabilityLabel,
-  externalStatusLabel,
-  externalStatusTone,
-  jobStatusLabel,
+  mcpApprovalLabel,
+  mcpRiskLabel,
   mcpStatusLabel,
-  mcpStatusTone,
   mcpToolFullName,
-  networkLabel,
-  onboardingStageLabel,
   toolCategoryLabel,
   toolDisplayName,
-  toolHealthLabel,
-  toolHealthTone,
-  toolSourceLabel,
 } from "../labels";
 import { Modal } from "../components/Modal";
 import {
-  EmptyBlock,
   ErrorBlock,
   Feedback,
-  Field,
   Icon,
   LoadingBlock,
-  TermEn,
   errorMessage,
-  formatDateTime,
-  formatDuration,
-  shortId,
-  splitLines,
-  splitTags,
 } from "../components/ui";
+import { BuiltinToolCard } from "./tools/BuiltinToolCard";
+import { CatalogEmpty, CatalogIconButton } from "./tools/CatalogUI";
+import { ExternalPluginCard } from "./tools/ExternalPluginCard";
+import { McpProbeResult } from "./tools/McpProbeResult";
+import { McpServerCard } from "./tools/McpServerCard";
+import { PluginDiscovery } from "./tools/PluginDiscovery";
+import { PluginOnboarding } from "./tools/PluginOnboarding";
+import { SkillCard } from "./tools/SkillCard";
+import { McpServerModal } from "./tools/McpServerModal";
+import { McpImportModal } from "./tools/McpImportModal";
+import { SkillModal } from "./tools/SkillModal";
 
 type ToolTab = "builtin" | "plugins" | "mcp" | "skills";
 
@@ -64,7 +61,6 @@ const TABS: Array<{ id: ToolTab; label: string }> = [
   { id: "skills", label: "技能" },
 ];
 
-const STAGES = ["fetching", "cloning", "detecting", "building", "healthcheck", "ready"];
 
 interface AgentToolEntry {
   id: string;
@@ -88,567 +84,44 @@ function setBusyKey(map: BusyMap, key: string, value: string | null): BusyMap {
   return next;
 }
 
-/** Parse `KEY=VALUE` lines for MCP env; values keep everything after the first `=`. */
-function parseEnvLines(text: string): { env: Record<string, string>; error?: string } {
-  const env: Record<string, string> = {};
-  for (const line of splitLines(text)) {
-    const index = line.indexOf("=");
-    if (index <= 0) {
-      return { env, error: `环境变量需为 KEY=VALUE（每行一个）：${line}` };
-    }
-    const key = line.slice(0, index).trim();
-    const value = line.slice(index + 1);
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      return { env, error: `环境变量名不合法：${key}` };
-    }
-    env[key] = value;
-  }
-  return { env };
+function includesQuery(
+  query: string,
+  values: Array<string | null | undefined>,
+): boolean {
+  return values.some((value) => value?.toLowerCase().includes(query));
 }
 
-function jobTone(status: string): string {
-  if (status === "failed") return "pill--bad";
-  if (status === "completed") return "pill--ok";
-  return "pill--warn";
-}
-
-function OnboardingProgress({
-  job,
-  onEnable,
-  onRetry,
-  busy,
-  retrying,
+function SearchEmpty({
+  label,
+  onClear,
 }: {
-  job: OnboardingJob;
-  onEnable: (toolId: string) => void;
-  onRetry: (jobId: string) => void;
-  busy: boolean;
-  retrying: boolean;
+  label: string;
+  onClear: () => void;
 }) {
-  const finished = job.status === "completed" || job.stage === "ready";
-  const stageIndex = STAGES.indexOf(job.stage);
-  const current =
-    finished || job.stage === "failed"
-      ? STAGES.length
-      : stageIndex >= 0
-        ? stageIndex
-        : 0;
-  const progress = Math.max(0, Math.min(100, job.progress ?? 0));
+  const title = label.startsWith("MCP")
+    ? `没有匹配的 ${label}`
+    : `没有匹配的${label}`;
   return (
-    <div className="onboarding" aria-label="接入进度">
-      <div className="onboarding__head">
-        <div className="onboarding__repo">
-          <strong>{job.repo_url}</strong>
-          <span className="muted">
-            任务 {shortId(job.id, 8)}
-            {job.owner || job.repo ? ` · ${job.owner}/${job.repo}` : ""}
-          </span>
-        </div>
-        <div className="onboarding__state">
-          <span
-            className={`pill ${jobTone(job.status)}`}
-            title={`status: ${job.status}`}
-          >
-            {jobStatusLabel(job.status)}
-          </span>
-          <span title={`stage: ${job.stage}`}>阶段 {onboardingStageLabel(job.stage)}</span>
-          <span>{progress}%</span>
-          <span>已用时 {formatDuration(job.elapsed_s)}</span>
-        </div>
-      </div>
-      <div className="onboarding__steps" aria-label="接入阶段">
-        {STAGES.map((stage, index) => {
-          const state =
-            index < current
-              ? "is-done"
-              : index === current
-                ? job.status === "failed"
-                  ? "is-failed"
-                  : "is-active"
-                : "";
-          return (
-            <span
-              key={stage}
-              className={`onboarding-step ${state}`}
-              title={stage}
-            >
-              {index < current ? "✓ " : ""}
-              {onboardingStageLabel(stage)}
-            </span>
-          );
-        })}
-      </div>
-      <div
-        className="progress"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={progress}
-        aria-label="接入进度"
-      >
-        <span style={{ width: `${progress}%` }} />
-      </div>
-      {job.error ? (
-        <p className="form-error" role="alert">
-          {job.error}
-        </p>
-      ) : null}
-      <div className="onboarding__actions">
-        {job.manifest?.ready_to_enable && !job.manifest.enabled ? (
-          <button
-            type="button"
-            className="btn btn--primary"
-            onClick={() => onEnable(job.manifest!.id)}
-            disabled={busy}
-            aria-busy={busy}
-          >
-            <Icon name="check" size={18} />
-            {busy ? "正在启用…" : "启用该插件"}
-          </button>
-        ) : null}
-        {job.status === "failed" ? (
-          <button
-            type="button"
-            className="btn"
-            onClick={() => onRetry(job.id)}
-            disabled={retrying}
-            aria-busy={retrying}
-          >
-            <Icon name="retry" size={18} />
-            {retrying ? "正在重试…" : "重试接入"}
-          </button>
-        ) : null}
-      </div>
-      {job.logs?.length ? (
-        <div className="onboarding__logs" aria-label="接入日志">
-          {job.logs.slice(-8).map((line, index) => (
-            <code key={`${index}-${line}`}>{line}</code>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* 0.6.2: MCP server create / edit form                                */
-/* ------------------------------------------------------------------ */
-
-function McpServerModal({
-  open,
-  editing,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  editing: McpServer | null;
-  onClose: () => void;
-  onSaved: (server: McpServer) => void | Promise<void>;
-}) {
-  const formId = useId();
-  const [name, setName] = useState("");
-  const [command, setCommand] = useState("");
-  const [argsText, setArgsText] = useState("");
-  const [envText, setEnvText] = useState("");
-  const [clearEnv, setClearEnv] = useState(false);
-  const [timeoutS, setTimeoutS] = useState("30");
-  const [enabled, setEnabled] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (!open) return;
-    setName(editing?.name ?? "");
-    setCommand(editing?.command ?? "");
-    setArgsText((editing?.args ?? []).join("\n"));
-    setEnvText("");
-    setClearEnv(false);
-    setTimeoutS(String(editing?.timeout_s ?? 30));
-    setEnabled(editing ? Boolean(editing.enabled) : true);
-    setSaving(false);
-    setError("");
-  }, [open, editing]);
-
-  if (!open) return null;
-
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (saving) return;
-    const trimmedName = name.trim();
-    const trimmedCommand = command.trim();
-    if (!trimmedName) {
-      setError("请填写服务器名称");
-      return;
-    }
-    if (!trimmedCommand) {
-      setError("请填写启动命令");
-      return;
-    }
-    const timeout = Number(timeoutS.trim() || "30");
-    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 300) {
-      setError("超时需为 1–300 的整数秒");
-      return;
-    }
-    const parsedEnv = parseEnvLines(envText);
-    if (parsedEnv.error) {
-      setError(parsedEnv.error);
-      return;
-    }
-    setSaving(true);
-    setError("");
-    try {
-      const payload: McpServerInput = {
-        name: trimmedName,
-        command: trimmedCommand,
-        args: splitLines(argsText),
-        timeout_s: timeout,
-        enabled,
-      };
-      // Contract env semantics: omit -> keep stored values; {} -> clear.
-      if (clearEnv) payload.env = {};
-      else if (Object.keys(parsedEnv.env).length > 0) payload.env = parsedEnv.env;
-      const saved = editing
-        ? await api.updateMcpServer(editing.id, payload)
-        : await api.createMcpServer(payload);
-      await onSaved(saved);
-    } catch (reason) {
-      setError(errorMessage(reason, editing ? "保存 MCP 服务器失败" : "新增 MCP 服务器失败"));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const existingKeys = editing?.env_keys ?? [];
-
-  return (
-    <Modal
-      open={open}
-      title={editing ? "编辑 MCP 服务器" : "新增 MCP 服务器"}
-      subtitle={editing ? `${editing.name} · ${editing.id}` : "stdio · 保存后自动探测工具"}
-      size="md"
-      onClose={() => {
-        if (!saving) onClose();
-      }}
-      footer={
-        <>
-          <button
-            type="button"
-            className="btn btn--ghost"
-            onClick={onClose}
-            disabled={saving}
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            form={formId}
-            className="btn btn--primary"
-            disabled={saving}
-            aria-busy={saving}
-          >
-            <Icon name={saving ? "refresh" : "check"} size={18} />
-            {saving ? "正在保存并探测…" : editing ? "保存并重新探测" : "保存并探测"}
-          </button>
-        </>
-      }
+    <CatalogEmpty
+      icon="search"
+      tone="sky"
+      title={title}
+      detail="换个关键词，或清除搜索查看全部。"
     >
-      <form id={formId} className="form-stack" onSubmit={handleSubmit} noValidate>
-        <Field label="名称" htmlFor={`${formId}-name`} required>
-          <input
-            id={`${formId}-name`}
-            type="text"
-            data-autofocus
-            value={name}
-            maxLength={120}
-            onChange={(event) => setName(event.target.value)}
-            placeholder="例如：本地文件系统 MCP"
-            autoComplete="off"
-            disabled={saving}
-            required
-          />
-        </Field>
-        <Field
-          label="启动命令"
-          htmlFor={`${formId}-command`}
-          required
-          hint="后端以 stdio 启动该命令并通过换行分隔的 JSON-RPC 2.0 通信（initialize → tools/list / tools/call）。"
-        >
-          <input
-            id={`${formId}-command`}
-            type="text"
-            value={command}
-            onChange={(event) => setCommand(event.target.value)}
-            placeholder="例如：npx 或 python"
-            autoComplete="off"
-            disabled={saving}
-            required
-          />
-        </Field>
-        <Field
-          label="参数（每行一个）"
-          htmlFor={`${formId}-args`}
-          hint="每个非空行作为一个命令行参数原样传递。"
-        >
-          <textarea
-            id={`${formId}-args`}
-            rows={3}
-            value={argsText}
-            onChange={(event) => setArgsText(event.target.value)}
-            placeholder={"-y\n@modelcontextprotocol/server-filesystem\nF:\\workspace"}
-            disabled={saving}
-          />
-        </Field>
-        <Field
-          label="环境变量（每行 KEY=VALUE）"
-          htmlFor={`${formId}-env`}
-          hint={
-            editing
-              ? `编辑时留空表示保持原 env 不变（当前键：${
-                  existingKeys.length ? existingKeys.join("、") : "无"
-                }）；填写后将以这些键值提交。值只保存到密钥存储，界面只显示键名。`
-              : "可选。值保存到密钥存储（secrets），界面与响应只返回键名。"
-          }
-        >
-          <textarea
-            id={`${formId}-env`}
-            rows={3}
-            value={envText}
-            onChange={(event) => setEnvText(event.target.value)}
-            placeholder={"API_KEY=...\nLOG_LEVEL=info"}
-            disabled={saving || clearEnv}
-          />
-        </Field>
-        {editing ? (
-          <label className="checkbox-field" htmlFor={`${formId}-clear-env`}>
-            <input
-              id={`${formId}-clear-env`}
-              type="checkbox"
-              checked={clearEnv}
-              onChange={(event) => {
-                setClearEnv(event.target.checked);
-                if (event.target.checked) setEnvText("");
-              }}
-              disabled={saving}
-            />
-            <span>
-              <strong>清空已有环境变量</strong>
-              <small>
-                显式提交空映射 <code>env: {"{}"}</code>，删除该服务器已保存的全部环境变量密钥；不勾选且留空则保持原 env。
-              </small>
-            </span>
-          </label>
-        ) : null}
-        <Field
-          label="超时（秒）"
-          htmlFor={`${formId}-timeout`}
-          hint="1–300 秒，默认 30 秒；超时后后端会终止探测/调用的子进程。"
-        >
-          <input
-            id={`${formId}-timeout`}
-            type="number"
-            min={1}
-            max={300}
-            step={1}
-            value={timeoutS}
-            onChange={(event) => setTimeoutS(event.target.value)}
-            disabled={saving}
-          />
-        </Field>
-        <label className="checkbox-field" htmlFor={`${formId}-enabled`}>
-          <input
-            id={`${formId}-enabled`}
-            type="checkbox"
-            checked={enabled}
-            onChange={(event) => setEnabled(event.target.checked)}
-            disabled={saving}
-          />
-          <span>
-            <strong>启用该 MCP 服务器</strong>
-            <small>启用后其工具会进入 Agent 可用工具，并可在新建会话时勾选为附加工具。</small>
-          </span>
-        </label>
-        {error ? (
-          <p className="form-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </form>
-    </Modal>
+      <button type="button" className="btn" onClick={onClear}>
+        <Icon name="close" size={16} />
+        清除搜索
+      </button>
+    </CatalogEmpty>
   );
 }
-
-/* ------------------------------------------------------------------ */
-/* 0.6.2: skill create / edit form                                     */
-/* ------------------------------------------------------------------ */
-
-function SkillModal({
-  open,
-  editing,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  editing: Skill | null;
-  onClose: () => void;
-  onSaved: (skill: Skill) => void | Promise<void>;
-}) {
-  const formId = useId();
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [instructions, setInstructions] = useState("");
-  const [tagsText, setTagsText] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (!open) return;
-    setName(editing?.name ?? "");
-    setDescription(editing?.description ?? "");
-    setInstructions(editing?.instructions ?? "");
-    setTagsText((editing?.tags ?? []).join(", "));
-    setSaving(false);
-    setError("");
-  }, [open, editing]);
-
-  if (!open) return null;
-
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (saving) return;
-    const trimmedName = name.trim();
-    const trimmedInstructions = instructions.trim();
-    if (!trimmedName) {
-      setError("请填写技能名称");
-      return;
-    }
-    if (!trimmedInstructions) {
-      setError("请填写技能说明 / instructions");
-      return;
-    }
-    setSaving(true);
-    setError("");
-    try {
-      const payload: SkillInput = {
-        name: trimmedName,
-        description: description.trim(),
-        instructions: trimmedInstructions,
-        tags: splitTags(tagsText),
-      };
-      const saved = editing
-        ? await api.updateSkill(editing.id, payload)
-        : await api.createSkill(payload);
-      await onSaved(saved);
-    } catch (reason) {
-      setError(errorMessage(reason, editing ? "保存技能失败" : "新增技能失败"));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Modal
-      open={open}
-      title={editing ? "编辑技能" : "新增技能"}
-      subtitle={editing ? `${editing.name}${editing.builtin ? " · 内置技能" : ""}` : "可复用的说明 / 清单"}
-      size="md"
-      onClose={() => {
-        if (!saving) onClose();
-      }}
-      footer={
-        <>
-          <button
-            type="button"
-            className="btn btn--ghost"
-            onClick={onClose}
-            disabled={saving}
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            form={formId}
-            className="btn btn--primary"
-            disabled={saving}
-            aria-busy={saving}
-          >
-            <Icon name={saving ? "refresh" : "check"} size={18} />
-            {saving ? "正在保存…" : "保存技能"}
-          </button>
-        </>
-      }
-    >
-      <form id={formId} className="form-stack" onSubmit={handleSubmit} noValidate>
-        <Field label="名称" htmlFor={`${formId}-name`} required>
-          <input
-            id={`${formId}-name`}
-            type="text"
-            data-autofocus
-            value={name}
-            maxLength={120}
-            onChange={(event) => setName(event.target.value)}
-            placeholder="例如：API 越权核查清单"
-            autoComplete="off"
-            disabled={saving}
-            required
-          />
-        </Field>
-        <Field label="描述" htmlFor={`${formId}-desc`}>
-          <input
-            id={`${formId}-desc`}
-            type="text"
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            placeholder="一句话说明这个技能适合什么场景"
-            disabled={saving}
-          />
-        </Field>
-        <Field
-          label="说明 / instructions"
-          htmlFor={`${formId}-instructions`}
-          required
-          hint="勾选该技能的会话会把这段说明注入规划 / 执行 / 问答上下文（后端会按条数和总长度截断）。"
-        >
-          <textarea
-            id={`${formId}-instructions`}
-            rows={8}
-            value={instructions}
-            onChange={(event) => setInstructions(event.target.value)}
-            placeholder={"例如：\n1. 检查每个接口的鉴权与对象归属校验；\n2. 用两个不同账号对比同一资源的响应差异；\n3. 保留请求与响应证据。"}
-            disabled={saving}
-            required
-          />
-        </Field>
-        <Field
-          label="标签（逗号分隔）"
-          htmlFor={`${formId}-tags`}
-          hint="用于在列表中快速识别，例如：web, auth, recon"
-        >
-          <input
-            id={`${formId}-tags`}
-            type="text"
-            value={tagsText}
-            onChange={(event) => setTagsText(event.target.value)}
-            placeholder="web, auth, check-list"
-            disabled={saving}
-          />
-        </Field>
-        {error ? (
-          <p className="form-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </form>
-    </Modal>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Tools page                                                          */
-/* ------------------------------------------------------------------ */
 
 export function ToolsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = normalizeTab(searchParams.get("tab"));
+  /* Display-only filter for the active tab; never mutates catalog state. */
+  const [searchQuery, setSearchQuery] = useState("");
+  const repoInputRef = useRef<HTMLInputElement>(null);
 
   /* built-in / plugin tools */
   const [tools, setTools] = useState<ToolInfo[]>([]);
@@ -676,6 +149,7 @@ export function ToolsPage() {
   /* per-item busy maps: independent busy state per card / server / skill */
   const [toolBusy, setToolBusy] = useState<BusyMap>({});
   const [mcpBusy, setMcpBusy] = useState<BusyMap>({});
+  const [mcpToolBusy, setMcpToolBusy] = useState<BusyMap>({});
   const [skillBusy, setSkillBusy] = useState<BusyMap>({});
   const [deletingPlugin, setDeletingPlugin] = useState(false);
 
@@ -695,6 +169,10 @@ export function ToolsPage() {
   const [mcpDeleteTarget, setMcpDeleteTarget] = useState<McpServer | null>(null);
   const [mcpDeleting, setMcpDeleting] = useState(false);
   const [mcpDeleteError, setMcpDeleteError] = useState("");
+  /* 0.6.3: MCP JSON import, per-server logs, tool policy busy handled by mcpToolBusy */
+  const [mcpImportOpen, setMcpImportOpen] = useState(false);
+  const [mcpLogs, setMcpLogs] = useState<Record<string, McpLogs>>({});
+  const [mcpLogsError, setMcpLogsError] = useState<Record<string, string>>({});
 
   /* skill dialog + delete */
   const [skillModal, setSkillModal] = useState<{
@@ -705,10 +183,17 @@ export function ToolsPage() {
   const [skillDeleting, setSkillDeleting] = useState(false);
   const [skillDeleteError, setSkillDeleteError] = useState("");
 
+  /* Monotonic token: overlapping silent refreshes (poll completion + card
+     actions) must not let an older response overwrite newer state. */
+  const refreshSeqRef = useRef(0);
   const refresh = useCallback(async (silent = false) => {
+    const seq = refreshSeqRef.current + 1;
+    refreshSeqRef.current = seq;
+    const isCurrent = () => refreshSeqRef.current === seq;
     if (!silent) setLoading(true);
     try {
       const response = await api.getToolsWithExternal();
+      if (!isCurrent()) return;
       const builtin = response.groups?.builtin ?? response.tools ?? [];
       const plugins = response.groups?.plugins ?? response.external_tools ?? [];
       setTools(builtin);
@@ -737,36 +222,44 @@ export function ToolsPage() {
         setAgentToolIds(ids);
       }
 
-      // MCP servers: prefer groups.mcp; fall back to /api/mcp/servers.
-      if (Array.isArray(response.groups?.mcp)) {
-        setMcpServers(response.groups.mcp);
-        setMcpLoadError("");
-      } else {
-        try {
-          const mcpResponse = await api.listMcpServers();
-          setMcpServers(mcpResponse.servers ?? []);
-          setMcpLoadError("");
-        } catch (reason) {
-          setMcpLoadError(errorMessage(reason, "加载 MCP 服务器失败"));
-        }
-      }
-
-      // Skills are independent from /api/tools availability.
-      try {
-        const skillResponse = await api.listSkills();
-        setSkills(skillResponse.skills ?? []);
-        setSkillsLoadError("");
-      } catch (reason) {
-        setSkillsLoadError(errorMessage(reason, "加载技能列表失败"));
-      }
+      // MCP servers (prefer groups.mcp, else /api/mcp/servers) and skills are
+      // independent of each other; fetch them in parallel with isolated errors.
+      const groupMcp = response.groups?.mcp;
+      const mcpPromise: Promise<{ servers: McpServer[]; error: string }> =
+        Array.isArray(groupMcp)
+          ? Promise.resolve({ servers: groupMcp, error: "" })
+          : api
+              .listMcpServers()
+              .then((value) => ({ servers: value.servers ?? [], error: "" }))
+              .catch((reason: unknown) => ({
+                servers: [] as McpServer[],
+                error: errorMessage(reason, "加载 MCP 服务器失败"),
+              }));
+      const skillsPromise = api.listSkills().then(
+        (value) => ({ skills: value.skills ?? [], error: "" }),
+        (reason: unknown) => ({
+          skills: [] as Skill[],
+          error: errorMessage(reason, "加载技能列表失败"),
+        }),
+      );
+      const [mcpResult, skillsResult] = await Promise.all([
+        mcpPromise,
+        skillsPromise,
+      ]);
+      if (!isCurrent()) return;
+      setMcpServers(mcpResult.servers);
+      setMcpLoadError(mcpResult.error);
+      setSkills(skillsResult.skills);
+      setSkillsLoadError(skillsResult.error);
 
       setLoadError("");
     } catch (reason) {
+      if (!isCurrent()) return;
       const message = errorMessage(reason, "加载工具列表失败");
       if (silent) setToolError(message);
       else setLoadError(message);
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && isCurrent()) setLoading(false);
     }
   }, []);
 
@@ -850,34 +343,128 @@ export function ToolsPage() {
     };
   }, [activeJobKey, refresh]);
 
-  const agentTools = useMemo<AgentToolEntry[]>(
-    () =>
-      agentToolIds.map((id) => {
-        const kind = agentToolKind(id, tools, externalTools);
-        if (kind === "builtin") {
-          return { id, label: toolDisplayName(id), kind };
-        }
-        if (kind === "mcp") {
-          let label = id;
-          for (const server of mcpServers) {
-            for (const tool of server.tools ?? []) {
-              if (mcpToolFullName(server.id, tool.name) === id) {
-                label = `${server.name} · ${tool.name}`;
-              }
-            }
-          }
-          return { id, label, kind };
-        }
-        const plugin = externalTools.find(
-          (tool) => tool.id === id || tool.name === id,
+  const agentTools = useMemo<AgentToolEntry[]>(() => {
+    /* Index MCP tool names and plugins once instead of rescanning every server
+       / plugin for each available tool id. Later MCP labels win, matching the
+       previous nested-loop overwrite order. */
+    const mcpLabels = new Map<string, string>();
+    for (const server of mcpServers) {
+      for (const tool of server.tools ?? []) {
+        mcpLabels.set(
+          tool.full_name || mcpToolFullName(server.id, tool.name),
+          `${server.name} · ${tool.name}`,
         );
-        if (plugin) {
-          return { id: plugin.id, label: plugin.name, kind };
-        }
+      }
+    }
+    const pluginByKey = new Map<string, ExternalTool>();
+    for (const plugin of externalTools) {
+      if (plugin.id && !pluginByKey.has(plugin.id)) pluginByKey.set(plugin.id, plugin);
+      if (plugin.name && !pluginByKey.has(plugin.name)) {
+        pluginByKey.set(plugin.name, plugin);
+      }
+    }
+    return agentToolIds.map((id) => {
+      const kind = agentToolKind(id, tools, externalTools);
+      if (kind === "builtin") {
         return { id, label: toolDisplayName(id), kind };
-      }),
-    [agentToolIds, tools, externalTools, mcpServers],
-  );
+      }
+      if (kind === "mcp") {
+        return { id, label: mcpLabels.get(id) ?? id, kind };
+      }
+      const plugin = pluginByKey.get(id);
+      if (plugin) {
+        return { id: plugin.id, label: plugin.name, kind };
+      }
+      return { id, label: toolDisplayName(id), kind };
+    });
+  }, [agentToolIds, tools, externalTools, mcpServers]);
+
+  const agentKindCounts = useMemo(() => {
+    const counts: Record<AgentToolEntry["kind"], number> = {
+      builtin: 0,
+      plugin: 0,
+      mcp: 0,
+    };
+    for (const tool of agentTools) counts[tool.kind] += 1;
+    return counts;
+  }, [agentTools]);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const visibleTools = useMemo(() => {
+    if (!normalizedQuery) return tools;
+    return tools.filter((tool) =>
+      includesQuery(normalizedQuery, [
+        tool.name,
+        toolDisplayName(tool.name),
+        tool.description,
+        tool.category,
+        toolCategoryLabel(tool.category),
+      ]),
+    );
+  }, [tools, normalizedQuery]);
+
+  const visibleExternalTools = useMemo(() => {
+    if (!normalizedQuery) return externalTools;
+    return externalTools.filter((tool) =>
+      includesQuery(normalizedQuery, [
+        tool.id,
+        tool.name,
+        tool.repo_url,
+        tool.error,
+        tool.language,
+        tool.license,
+        tool.commit,
+        tool.adapter_type,
+        (tool.capabilities ?? [])
+          .map((capability) => `${capability} ${capabilityLabel(capability)}`)
+          .join(" "),
+      ]),
+    );
+  }, [externalTools, normalizedQuery]);
+
+  const visibleMcpServers = useMemo(() => {
+    if (!normalizedQuery) return mcpServers;
+    return mcpServers.filter((server) => {
+      const toolText = (server.tools ?? [])
+        .map((tool) =>
+          [tool.name, tool.full_name, tool.description]
+            .filter(Boolean)
+            .join(" "),
+        )
+        .join(" ");
+      return includesQuery(normalizedQuery, [
+        server.id,
+        server.name,
+        server.url,
+        server.command,
+        (server.args ?? []).join(" "),
+        server.image,
+        server.last_error,
+        server.connection?.last_error,
+        toolText,
+      ]);
+    });
+  }, [mcpServers, normalizedQuery]);
+
+  const visibleSkills = useMemo(() => {
+    if (!normalizedQuery) return skills;
+    return skills.filter((skill) =>
+      includesQuery(normalizedQuery, [
+        skill.id,
+        skill.name,
+        skill.description,
+        skill.instructions,
+        (skill.tags ?? []).join(" "),
+      ]),
+    );
+  }, [skills, normalizedQuery]);
+
+  const currentTabLabel =
+    TABS.find((item) => item.id === tab)?.label ?? "工具与扩展";
+  const searchTabLabel = currentTabLabel.startsWith("MCP")
+    ? ` ${currentTabLabel}`
+    : currentTabLabel;
+  const hasSearchQuery = Boolean(normalizedQuery);
 
   const setTab = (next: ToolTab) => {
     const params = new URLSearchParams(searchParams);
@@ -962,6 +549,20 @@ export function ToolsPage() {
       setRetryingJobId("");
     }
   };
+
+  const handlePluginJobStarted = useCallback(
+    async (jobId: string) => {
+      try {
+        const full = await api.getOnboarding(jobId);
+        upsertJob(full);
+        setSelectedJobId(full.id);
+      } catch {
+        await loadJobs();
+        setSelectedJobId(jobId);
+      }
+    },
+    [loadJobs, upsertJob],
+  );
 
   /* ---------------- built-in / plugin tools ---------------- */
 
@@ -1079,6 +680,102 @@ export function ToolsPage() {
     }
   };
 
+  const handleLoadMcpLogs = async (server: McpServer) => {
+    if (mcpBusy[server.id]) return;
+    setMcpBusy((previous) => setBusyKey(previous, server.id, "logs"));
+    setMcpLogsError((previous) => {
+      const next = { ...previous };
+      delete next[server.id];
+      return next;
+    });
+    try {
+      const logs = await api.getMcpLogs(server.id, 200);
+      setMcpLogs((previous) => ({ ...previous, [server.id]: logs }));
+    } catch (reason) {
+      setMcpLogsError((previous) => ({
+        ...previous,
+        [server.id]: errorMessage(reason, "读取 MCP 日志失败"),
+      }));
+    } finally {
+      setMcpBusy((previous) => setBusyKey(previous, server.id, null));
+    }
+  };
+
+  const closeMcpLogs = (serverId: string) => {
+    setMcpLogs((previous) => {
+      const next = { ...previous };
+      delete next[serverId];
+      return next;
+    });
+    setMcpLogsError((previous) => {
+      const next = { ...previous };
+      delete next[serverId];
+      return next;
+    });
+  };
+
+  const handleUpdateMcpToolPolicy = async (
+    server: McpServer,
+    tool: McpToolInfo,
+    patch: McpToolPolicyPatch,
+  ) => {
+    const key = `${server.id}::${tool.name}`;
+    if (mcpToolBusy[key]) return;
+    setMcpToolBusy((previous) => setBusyKey(previous, key, "policy"));
+    setToolError("");
+    setActionNotice("");
+    try {
+      const updated = await api.updateMcpToolPolicy(server.id, tool.name, patch);
+      setMcpServers((previous) =>
+        previous.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      setMcpProbe((previous) =>
+        previous && previous.server.id === updated.id
+          ? { ...previous, server: updated }
+          : previous,
+      );
+      // Enabling/disabling a tool changes the Agent's available tool set.
+      if (patch.enabled !== undefined) await refresh(true);
+      const fullName = tool.full_name || mcpToolFullName(server.id, tool.name);
+      const parts: string[] = [];
+      if (patch.enabled !== undefined) {
+        parts.push(patch.enabled ? "已启用" : "已停用");
+      }
+      if (patch.risk !== undefined) {
+        parts.push(`风险=${mcpRiskLabel(patch.risk)}`);
+      }
+      if (patch.approval !== undefined) {
+        parts.push(`审批=${mcpApprovalLabel(patch.approval)}`);
+      }
+      setActionNotice(`已更新工具「${fullName}」策略：${parts.join("，")}。`);
+    } catch (reason) {
+      setToolError(errorMessage(reason, "更新 MCP 工具策略失败"));
+    } finally {
+      setMcpToolBusy((previous) => setBusyKey(previous, key, null));
+    }
+  };
+
+  const handleMcpImported = async (result: McpImportResult) => {
+    const imported = result.servers ?? [];
+    if (imported.length) {
+      setMcpServers((previous) => {
+        const next = [...previous];
+        for (const server of imported) {
+          const index = next.findIndex((item) => item.id === server.id);
+          if (index >= 0) next[index] = server;
+          else next.push(server);
+        }
+        return next;
+      });
+    }
+    await refresh(true);
+    const ok = imported.length;
+    const failed = result.errors?.length ?? 0;
+    setActionNotice(
+      `MCP 配置导入完成：成功 ${ok} 个${failed ? `，失败 ${failed} 个` : ""}。`,
+    );
+  };
+
   const confirmDeleteMcp = async () => {
     if (!mcpDeleteTarget || mcpDeleting) return;
     setMcpDeleting(true);
@@ -1087,6 +784,7 @@ export function ToolsPage() {
       const removed = mcpDeleteTarget;
       await api.deleteMcpServer(removed.id);
       setMcpServers((previous) => previous.filter((item) => item.id !== removed.id));
+      closeMcpLogs(removed.id);
       setMcpDeleteTarget(null);
       setMcpProbe((previous) =>
         previous && previous.server.id === removed.id ? null : previous,
@@ -1151,63 +849,98 @@ export function ToolsPage() {
 
   return (
     <div className="page tools-page">
-      <header className="page-head">
-        <div>
-          <p className="eyebrow">系统 · 工具与扩展</p>
+      <header className="tools-hero">
+        <div className="tools-hero__copy">
           <h1>工具与扩展</h1>
           <p className="page-sub">
-            0.6.2：内置工具、插件（GitHub 接入）、MCP 服务器（stdio 真实接入）与技能均可管理。启用的内置
-            / 插件 / MCP 工具进入 Agent 可用工具；技能在新建会话时勾选，注入规划、执行与问答上下文。
+            管理 Agent 可调用的工具、插件、MCP 服务器与技能。
           </p>
         </div>
-        <div className="page-head__actions">
-          <button
-            type="button"
-            className="btn"
+        <div className="tools-hero__refresh">
+          <CatalogIconButton
+            icon="refresh"
+            busy={loading}
+            disabled={loading}
             onClick={() => {
               void refresh();
               void loadJobs();
             }}
-            disabled={loading}
-          >
-            <Icon name="refresh" size={18} />
-            刷新列表
-          </button>
+            label="刷新工具与扩展列表"
+            title={loading ? "正在刷新…" : "刷新列表"}
+          />
         </div>
       </header>
 
       {toolError ? <Feedback kind="error">{toolError}</Feedback> : null}
       {actionNotice ? <Feedback kind="ok">{actionNotice}</Feedback> : null}
 
-      <div className="tabs tools-tabs" role="tablist" aria-label="工具与扩展分类">
-        {TABS.map((item, index) => {
-          const selected = tab === item.id;
-          const count =
-            item.id === "builtin"
-              ? tools.length
-              : item.id === "plugins"
-                ? externalTools.length
-                : item.id === "mcp"
-                  ? mcpServers.length
-                  : skills.length;
-          return (
+      <div className="tools-toolbar">
+        <div
+          className="tabs tools-tabs"
+          role="tablist"
+          aria-label="工具与扩展分类"
+        >
+          {TABS.map((item, index) => {
+            const selected = tab === item.id;
+            const count =
+              item.id === "builtin"
+                ? tools.length
+                : item.id === "plugins"
+                  ? externalTools.length
+                  : item.id === "mcp"
+                    ? mcpServers.length
+                    : skills.length;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                id={`tools-tab-${item.id}`}
+                aria-selected={selected}
+                aria-controls={`tools-panel-${item.id}`}
+                tabIndex={selected ? 0 : -1}
+                className={`tab${selected ? " is-active" : ""}`}
+                onClick={() => setTab(item.id)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+              >
+                {item.label}
+                <span className="count">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="tools-search" role="search">
+          <Icon name="search" size={18} />
+          <label className="sr-only" htmlFor="tools-search-input">
+            搜索{searchTabLabel}
+          </label>
+          <input
+            id="tools-search-input"
+            type="search"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && searchQuery) {
+                event.preventDefault();
+                setSearchQuery("");
+              }
+            }}
+            placeholder={`搜索${searchTabLabel}…`}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {searchQuery ? (
             <button
-              key={item.id}
               type="button"
-              role="tab"
-              id={`tools-tab-${item.id}`}
-              aria-selected={selected}
-              aria-controls={`tools-panel-${item.id}`}
-              tabIndex={selected ? 0 : -1}
-              className={`tab${selected ? " is-active" : ""}`}
-              onClick={() => setTab(item.id)}
-              onKeyDown={(event) => handleTabKeyDown(event, index)}
+              className="tools-search__clear"
+              onClick={() => setSearchQuery("")}
+              aria-label="清除搜索"
+              title="清除搜索"
             >
-              {item.label}
-              <span className="count">{count}</span>
+              <Icon name="close" size={16} />
             </button>
-          );
-        })}
+          ) : null}
+        </div>
       </div>
 
       {loading ? (
@@ -1216,105 +949,41 @@ export function ToolsPage() {
         <ErrorBlock message={loadError} onRetry={() => void refresh()} />
       ) : tab === "builtin" ? (
         <section
-          className="card tools-section"
+          className="tools-panel"
           role="tabpanel"
           id="tools-panel-builtin"
           aria-labelledby="tools-tab-builtin"
         >
-          <div className="section-head">
-            <h2>
-              内置工具 <span className="count">{tools.length}</span>
-            </h2>
-          </div>
-          {tools.length === 0 ? (
-            <EmptyBlock
-              icon="tools"
-              title="暂无内置工具"
-              detail="后端 /api/tools 没有返回内置工具。"
-            />
+          {visibleTools.length === 0 ? (
+            hasSearchQuery ? (
+              <SearchEmpty
+                label="内置工具"
+                onClear={() => setSearchQuery("")}
+              />
+            ) : (
+              <CatalogEmpty
+                icon="tools"
+                tone="amber"
+                title="暂无内置工具"
+                detail="后端没有返回可管理的内置工具。"
+              />
+            )
           ) : (
-            <ul className="tool-grid">
-              {tools.map((tool) => {
-                const displayName = toolDisplayName(tool.name);
-                const busy = Boolean(toolBusy[tool.name]);
-                return (
-                  <li key={tool.name} className="tool-info-card">
-                    <div className="tool-info-card__head">
-                      <h3 title={tool.name}>
-                        {displayName} <TermEn>{tool.name}</TermEn>
-                      </h3>
-                      <span
-                        className={`pill pill--${toolHealthTone(tool.health)}`}
-                        title={`health: ${tool.health}`}
-                      >
-                        {toolHealthLabel(tool.health)}
-                      </span>
-                      <span className={`pill ${tool.enabled ? "pill--ok" : ""}`}>
-                        {tool.enabled ? "已启用" : "未启用"}
-                      </span>
-                    </div>
-                    <p className="tool-info-card__desc">
-                      {tool.description || "暂无描述"}
-                    </p>
-                    {tool.health_detail ? (
-                      <p className="tool-info-card__line">
-                        <span>健康详情</span>
-                        {tool.health_detail}
-                      </p>
-                    ) : null}
-                    <div className="tool-info-card__meta">
-                      <span title={tool.category}>
-                        分类：{toolCategoryLabel(tool.category)}
-                      </span>
-                      <span>
-                        超时：
-                        {tool.timeout_s === null ? "—" : `${tool.timeout_s} 秒`}
-                      </span>
-                      <span title={tool.source}>
-                        来源：{toolSourceLabel(tool.source)}
-                      </span>
-                    </div>
-                    <div className="tool-info-card__actions">
-                      <button
-                        type="button"
-                        className={`btn btn--sm ${
-                          tool.enabled ? "btn--warn" : "btn--primary"
-                        }`}
-                        onClick={() =>
-                          void toggleTool(tool.name, !tool.enabled, displayName)
-                        }
-                        disabled={busy}
-                        aria-busy={busy}
-                      >
-                        <Icon
-                          name={
-                            busy
-                              ? "refresh"
-                              : tool.enabled
-                                ? "close"
-                                : "check"
-                          }
-                          size={16}
-                        />
-                        {busy
-                          ? "正在保存…"
-                          : tool.enabled
-                            ? "停用"
-                            : "启用"}
-                      </button>
-                      <span className="muted">
-                        {tool.enabled
-                          ? "已启用，会进入 Agent 可用工具集合。"
-                          : "已停用，不会进入新会话的可用工具集合，也不会被 Agent 调用。"}
-                      </span>
-                    </div>
-                    <p className="tool-info-card__hint muted">
-                      是否需审批取决于会话权限模式与项目 RoE（沙箱模式下 run_shell
-                      等高风险工具默认需审批）。
-                    </p>
-                  </li>
-                );
-              })}
+            <ul className="tools-card-grid">
+              {visibleTools.map((tool) => (
+                <BuiltinToolCard
+                  key={tool.name}
+                  tool={tool}
+                  busy={Boolean(toolBusy[tool.name])}
+                  onToggle={(enabled) =>
+                    void toggleTool(
+                      tool.name,
+                      enabled,
+                      toolDisplayName(tool.name),
+                    )
+                  }
+                />
+              ))}
             </ul>
           )}
         </section>
@@ -1325,263 +994,68 @@ export function ToolsPage() {
           id="tools-panel-plugins"
           aria-labelledby="tools-tab-plugins"
         >
-          <section className="card tools-section" aria-labelledby="github-title">
-            <div className="section-head">
-              <div>
-                <h2 id="github-title">接入 GitHub 插件</h2>
-                <p className="card__sub">
-                  提交仓库地址后，后端会拉取代码、识别语言与入口、构建并执行健康检查；通过后即可启用并出现在
-                  Agent 可用工具中。仅支持公开仓库；需能识别入口并实现适配器，否则会停在「需要适配器」。
-                </p>
-              </div>
-            </div>
-            <form className="github-form" onSubmit={startOnboarding} noValidate>
-              <label className="sr-only" htmlFor="repo-url">
-                GitHub 仓库 URL
-              </label>
-              <input
-                id="repo-url"
-                type="url"
-                value={repoUrl}
-                onChange={(event) => setRepoUrl(event.target.value)}
-                placeholder="https://github.com/owner/repo"
-                disabled={starting}
+          <PluginDiscovery
+            onJobStarted={handlePluginJobStarted}
+            onNotice={setActionNotice}
+          />
+          <PluginOnboarding
+            repoUrl={repoUrl}
+            onRepoUrlChange={setRepoUrl}
+            repoInputRef={repoInputRef}
+            starting={starting}
+            onSubmit={(event) => void startOnboarding(event)}
+            jobs={jobs}
+            jobsError={jobsError}
+            selectedJobId={selectedJobId}
+            onToggleJob={(jobId) => setSelectedJobId(jobId)}
+            onEnable={(toolId) => void enableTool(toolId)}
+            onRetry={(jobId) => void retryOnboarding(jobId)}
+            retryingJobId={retryingJobId}
+            toolBusy={toolBusy}
+          />
+
+          {visibleExternalTools.length === 0 ? (
+            hasSearchQuery ? (
+              <SearchEmpty
+                label="插件"
+                onClear={() => setSearchQuery("")}
               />
-              <button
-                type="submit"
-                className="btn btn--primary"
-                disabled={starting || !repoUrl.trim()}
-                aria-busy={starting}
-              >
-                <Icon name={starting ? "refresh" : "plus"} size={18} />
-                {starting ? "正在提交…" : "接入仓库"}
-              </button>
-            </form>
-          </section>
-
-          <section className="card tools-section" aria-labelledby="onboarding-jobs-title">
-            <div className="section-head">
-              <div>
-                <h2 id="onboarding-jobs-title">
-                  最近接入任务 <span className="count">{jobs.length}</span>
-                </h2>
-                <p className="card__sub">
-                  从后端恢复最近 50 条接入任务（按开始时间倒序）；进行中的任务每秒轮询，进入终态后自动刷新工具列表。点击任务查看阶段、日志与重试 / 启用操作。
-                </p>
-              </div>
-            </div>
-            {jobsError ? <Feedback kind="error">{jobsError}</Feedback> : null}
-            {jobs.length === 0 ? (
-              <p className="muted">
-                {jobsError
-                  ? "暂时读不到接入任务。"
-                  : "还没有接入任务。在上方提交 GitHub 仓库地址后，这里会显示进度并在刷新页面后恢复。"}
-              </p>
             ) : (
-              <ul className="job-list">
-                {jobs.map((job) => {
-                  const active = job.id === selectedJobId;
-                  const progress = Math.max(0, Math.min(100, job.progress ?? 0));
-                  const repoLabel =
-                    job.owner && job.repo
-                      ? `${job.owner}/${job.repo}`
-                      : job.repo || job.repo_url || "未知仓库";
-                  return (
-                    <li
-                      key={job.id}
-                      className={`job-item${active ? " is-active" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="job-row"
-                        onClick={() =>
-                          setSelectedJobId(active ? null : job.id)
-                        }
-                        aria-expanded={active}
-                        title={active ? "收起任务详情" : "查看任务详情"}
-                      >
-                        <span className="job-row__repo">
-                          <strong>{repoLabel}</strong>
-                          <small>{job.repo_url}</small>
-                        </span>
-                        <span
-                          className={`pill ${jobTone(job.status)}`}
-                          title={`status: ${job.status}`}
-                        >
-                          {jobStatusLabel(job.status)}
-                        </span>
-                        <span className="job-row__stage" title={`stage: ${job.stage}`}>
-                          {onboardingStageLabel(job.stage)} · {progress}%
-                        </span>
-                        <span className="job-row__time muted">
-                          {formatDateTime(job.started_at)}
-                        </span>
-                        <span className="job-row__chevron" aria-hidden="true">
-                          <Icon name="chevron" size={16} />
-                        </span>
-                      </button>
-                      {active ? (
-                        <OnboardingProgress
-                          job={job}
-                          onEnable={(toolId) => void enableTool(toolId)}
-                          onRetry={(jobId) => void retryOnboarding(jobId)}
-                          busy={Boolean(job.manifest && toolBusy[job.manifest.id])}
-                          retrying={retryingJobId === job.id}
-                        />
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
-
-          <section className="card tools-section" aria-labelledby="external-title">
-            <div className="section-head">
-              <h2 id="external-title">
-                插件（外部 GitHub 工具）{" "}
-                <span className="count">{externalTools.length}</span>
-              </h2>
-            </div>
-            {externalTools.length === 0 ? (
-              <EmptyBlock
+              <CatalogEmpty
                 icon="plug"
+                tone="violet"
                 title="还没有接入插件"
-                detail="在上方提交 GitHub 仓库地址，即可接入第一个插件。"
-              />
-            ) : (
-              <ul className="external-list">
-                {externalTools.map((tool) => {
-                  const busy = Boolean(toolBusy[tool.id]);
-                  const busyAction = toolBusy[tool.id];
-                  return (
-                    <li key={tool.id} className="external-card">
-                      <div className="external-card__main">
-                        <div className="external-card__head">
-                          <h3>{tool.name}</h3>
-                          <span
-                            className={`pill pill--${externalStatusTone(tool.status)}`}
-                            title={`status: ${tool.status}`}
-                          >
-                            {externalStatusLabel(tool.status)}
-                          </span>
-                          <span className={`pill ${tool.enabled ? "pill--ok" : ""}`}>
-                            {tool.enabled ? "已启用" : "未启用"}
-                          </span>
-                        </div>
-                        <p className="external-card__repo">
-                          <code>{tool.repo_url}</code>
-                        </p>
-                        <div className="external-card__meta">
-                          <span title={tool.commit || ""}>
-                            版本（commit） {tool.commit ? tool.commit.slice(0, 10) : "—"}
-                          </span>
-                          <span>许可 {tool.license || "—"}</span>
-                          <span title={tool.adapter_type || ""}>
-                            适配器 {adapterLabel(tool.adapter_type)}
-                          </span>
-                          <span>语言 {tool.language || "—"}</span>
-                          <span>超时 {tool.timeout_s} 秒</span>
-                        </div>
-                        <div className="chips chips--tight">
-                          {(tool.capabilities ?? []).length ? (
-                            tool.capabilities.map((capability) => (
-                              <span
-                                className="chip"
-                                key={capability}
-                                title={capability}
-                              >
-                                {capabilityLabel(capability)}
-                              </span>
-                            ))
-                          ) : (
-                            <span className="muted">暂无能力标签</span>
-                          )}
-                        </div>
-                        <div className="external-card__lines">
-                          <p>
-                            <span>入口</span>
-                            <code>{tool.entrypoint || "—"}</code>
-                          </p>
-                          <p>
-                            <span>健康检查</span>
-                            {tool.healthcheck_passed
-                              ? "已通过"
-                              : tool.error || "尚未通过"}
-                          </p>
-                          <p title={tool.network || ""}>
-                            <span>网络</span>
-                            {networkLabel(tool.network)}
-                          </p>
-                          {tool.log_path ? (
-                            <p>
-                              <span>日志</span>
-                              <code>{tool.log_path}</code>
-                            </p>
-                          ) : null}
-                        </div>
-                        {tool.healthcheck_output ? (
-                          <details className="edge-list">
-                            <summary>健康检查输出</summary>
-                            <pre>{tool.healthcheck_output}</pre>
-                          </details>
-                        ) : null}
-                        {tool.error ? (
-                          <p className="form-error" role="alert">
-                            {tool.error}
-                          </p>
-                        ) : null}
-                      </div>
-                      <div className="external-card__actions external-card__actions--stack">
-                        {tool.ready_to_enable && !tool.enabled ? (
-                          <button
-                            type="button"
-                            className="btn btn--primary"
-                            onClick={() => void enableTool(tool.id)}
-                            disabled={busy}
-                            aria-busy={busyAction === "enable"}
-                          >
-                            <Icon name="check" size={18} />
-                            {busyAction === "enable" ? "正在启用…" : "启用插件"}
-                          </button>
-                        ) : tool.enabled ? (
-                          <button
-                            type="button"
-                            className="btn btn--warn"
-                            onClick={() => void toggleTool(tool.id, false, tool.name)}
-                            disabled={busy}
-                            aria-busy={busyAction === "toggle"}
-                          >
-                            <Icon
-                              name={busyAction === "toggle" ? "refresh" : "close"}
-                              size={18}
-                            />
-                            {busyAction === "toggle" ? "正在停用…" : "停用"}
-                          </button>
-                        ) : (
-                          <span className="muted">
-                            通过健康检查并满足启用条件后可在此启用。
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--danger"
-                          onClick={() => {
-                            setDeleteError("");
-                            setDeleteTarget(tool);
-                          }}
-                          disabled={busy}
-                        >
-                          <Icon name="trash" size={18} />
-                          删除
-                        </button>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+                detail="在上方提交 GitHub 仓库地址，接入第一个插件。"
+              >
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => repoInputRef.current?.focus()}
+                >
+                  <Icon name="plus" size={18} />
+                  接入 GitHub
+                </button>
+              </CatalogEmpty>
+            )
+          ) : (
+            <ul className="tools-card-grid">
+              {visibleExternalTools.map((tool) => (
+                <ExternalPluginCard
+                  key={tool.id}
+                  tool={tool}
+                  busyAction={toolBusy[tool.id]}
+                  onEnable={() => void enableTool(tool.id)}
+                  onDisable={() =>
+                    void toggleTool(tool.id, false, tool.name)
+                  }
+                  onDelete={() => {
+                    setDeleteError("");
+                    setDeleteTarget(tool);
+                  }}
+                />
+              ))}
+            </ul>
+          )}
         </div>
       ) : tab === "mcp" ? (
         <div
@@ -1590,18 +1064,16 @@ export function ToolsPage() {
           id="tools-panel-mcp"
           aria-labelledby="tools-tab-mcp"
         >
-          <section className="card tools-section" aria-labelledby="mcp-title">
-            <div className="section-head">
-              <div>
-                <h2 id="mcp-title">
-                  MCP 服务器 <span className="count">{mcpServers.length}</span>
-                </h2>
-                <p className="card__sub">
-                  以 stdio（换行分隔 JSON-RPC 2.0）真实接入：保存后后端立即探测工具列表；启用服务器的工具以{" "}
-                  <code>mcp__&lt;server_id&gt;__&lt;tool&gt;</code> 进入 Agent
-                  可用工具，可在新建会话时作为附加工具勾选。环境变量值存入密钥存储，界面只显示键名。
-                </p>
-              </div>
+          {mcpServers.length > 0 ? (
+            <div className="tools-panel-bar">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setMcpImportOpen(true)}
+              >
+                <Icon name="download" size={18} />
+                导入 JSON
+              </button>
               <button
                 type="button"
                 className="btn btn--primary"
@@ -1611,203 +1083,88 @@ export function ToolsPage() {
                 新增 MCP 服务器
               </button>
             </div>
-            {mcpLoadError ? (
-              <Feedback kind="error">
-                {mcpLoadError}{" "}
-                <button
-                  type="button"
-                  className="btn btn--sm btn--ghost"
-                  onClick={() => void refresh(true)}
-                >
-                  重试
-                </button>
-              </Feedback>
-            ) : null}
-            {mcpServers.length === 0 ? (
-              <EmptyBlock
-                icon="plug"
-                title="还没有 MCP 服务器"
-                detail="点击右上角「新增 MCP 服务器」，填写名称、启动命令与可选参数，保存后会自动探测工具列表。"
+          ) : null}
+
+          {mcpLoadError ? (
+            <Feedback kind="error">
+              {mcpLoadError}{" "}
+              <button
+                type="button"
+                className="btn btn--sm btn--ghost"
+                onClick={() => void refresh(true)}
+              >
+                重试
+              </button>
+            </Feedback>
+          ) : null}
+
+          {visibleMcpServers.length === 0 ? (
+            hasSearchQuery ? (
+              <SearchEmpty
+                label="MCP 服务器"
+                onClear={() => setSearchQuery("")}
               />
             ) : (
-              <ul className="external-list">
-                {mcpServers.map((server) => {
-                  const busyAction = mcpBusy[server.id];
-                  const busy = Boolean(busyAction);
-                  const toolCount = server.tools?.length ?? 0;
-                  const commandLine = [server.command, ...(server.args ?? [])]
-                    .filter(Boolean)
-                    .join(" ");
-                  return (
-                    <li key={server.id} className="external-card">
-                      <div className="external-card__main">
-                        <div className="external-card__head">
-                          <h3>{server.name}</h3>
-                          <span
-                            className={`pill pill--${mcpStatusTone(server.status)}`}
-                            title={`status: ${server.status}`}
-                          >
-                            {mcpStatusLabel(server.status)}
-                          </span>
-                          <span className={`pill ${server.enabled ? "pill--ok" : ""}`}>
-                            {server.enabled ? "已启用" : "未启用"}
-                          </span>
-                        </div>
-                        <div className="external-card__lines">
-                          <p>
-                            <span>命令</span>
-                            <code>{commandLine || "—"}</code>
-                          </p>
-                        </div>
-                        <div className="external-card__meta">
-                          <span title="已注册工具数">工具数 {toolCount}</span>
-                          <span>超时 {server.timeout_s} 秒</span>
-                          <span title={server.env_keys?.join(", ") || ""}>
-                            环境变量{" "}
-                            {server.env_keys?.length
-                              ? server.env_keys.join("、")
-                              : "无"}
-                          </span>
-                          <span title={server.id}>ID {shortId(server.id, 10)}</span>
-                        </div>
-                        {server.last_error ? (
-                          <p className="form-error" role="alert">
-                            {server.last_error}
-                          </p>
-                        ) : null}
-                        {toolCount > 0 ? (
-                          <details className="edge-list">
-                            <summary>工具列表（{toolCount}）</summary>
-                            <ul className="mcp-tool-list">
-                              {server.tools.map((tool) => (
-                                <li key={tool.name}>
-                                  <code>{mcpToolFullName(server.id, tool.name)}</code>
-                                  <span>{tool.description || "暂无描述"}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </details>
-                        ) : (
-                          <p className="muted">尚未探测到工具。</p>
-                        )}
-                      </div>
-                      <div className="external-card__actions external-card__actions--stack">
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => setMcpModal({ open: true, editing: server })}
-                          disabled={busy}
-                        >
-                          <Icon name="edit" size={18} />
-                          编辑
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => void handleRefreshMcp(server)}
-                          disabled={busy}
-                          aria-busy={busyAction === "refresh"}
-                        >
-                          <Icon
-                            name={busyAction === "refresh" ? "refresh" : "search"}
-                            size={18}
-                          />
-                          {busyAction === "refresh" ? "正在探测…" : "测试 / 刷新工具"}
-                        </button>
-                        <button
-                          type="button"
-                          className={`btn ${server.enabled ? "btn--warn" : "btn--primary"}`}
-                          onClick={() => void handleToggleMcp(server, !server.enabled)}
-                          disabled={busy}
-                          aria-busy={busyAction === "toggle"}
-                        >
-                          <Icon
-                            name={
-                              busyAction === "toggle"
-                                ? "refresh"
-                                : server.enabled
-                                  ? "close"
-                                  : "check"
-                            }
-                            size={18}
-                          />
-                          {busyAction === "toggle"
-                            ? "正在保存…"
-                            : server.enabled
-                              ? "停用"
-                              : "启用"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--danger"
-                          onClick={() => {
-                            setMcpDeleteError("");
-                            setMcpDeleteTarget(server);
-                          }}
-                          disabled={busy}
-                        >
-                          <Icon name="trash" size={18} />
-                          删除
-                        </button>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
-
-          {mcpProbe ? (
-            <section
-              className="card tools-section"
-              aria-label="MCP 探测结果"
-              aria-live="polite"
-            >
-              <div className="section-head">
-                <div>
-                  <h2>
-                    探测结果：{mcpProbe.server.name}{" "}
-                    <span
-                      className={`pill pill--${mcpStatusTone(mcpProbe.server.status)}`}
-                    >
-                      {mcpStatusLabel(mcpProbe.server.status)}
-                    </span>
-                  </h2>
-                  <p className="card__sub">
-                    最近一次{mcpProbe.action === "refresh" ? "刷新工具" : "保存"}
-                    后的探测结果；工具列表为后端实时返回，Agent 可用工具已同步刷新。
-                  </p>
-                </div>
+              <CatalogEmpty
+                icon="plug"
+                tone="teal"
+                title="还没有 MCP 服务器"
+                detail="新增或导入配置，保存后会自动探测工具。"
+              >
                 <button
                   type="button"
-                  className="btn btn--sm btn--ghost"
-                  onClick={() => setMcpProbe(null)}
+                  className="btn"
+                  onClick={() => setMcpImportOpen(true)}
                 >
-                  关闭
+                  <Icon name="download" size={18} />
+                  导入 JSON
                 </button>
-              </div>
-              {mcpProbe.server.last_error ? (
-                <p className="form-error" role="alert">
-                  {mcpProbe.server.last_error}
-                </p>
-              ) : null}
-              {mcpProbe.server.tools?.length ? (
-                <ul className="mcp-tool-list">
-                  {mcpProbe.server.tools.map((tool) => (
-                    <li key={tool.name}>
-                      <code>{mcpToolFullName(mcpProbe.server.id, tool.name)}</code>
-                      <span>{tool.description || "暂无描述"}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="muted">
-                  {mcpProbe.server.status === "failed"
-                    ? "探测失败，未获取到工具列表。"
-                    : "未探测到工具。"}
-                </p>
-              )}
-            </section>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => setMcpModal({ open: true, editing: null })}
+                >
+                  <Icon name="plus" size={18} />
+                  新增 MCP 服务器
+                </button>
+              </CatalogEmpty>
+            )
+          ) : (
+            <ul className="tools-card-grid">
+              {visibleMcpServers.map((server) => (
+                <McpServerCard
+                  key={server.id}
+                  server={server}
+                  busyAction={mcpBusy[server.id]}
+                  logs={mcpLogs[server.id]}
+                  logsError={mcpLogsError[server.id]}
+                  toolBusy={mcpToolBusy}
+                  onToggle={(enabled) =>
+                    void handleToggleMcp(server, enabled)
+                  }
+                  onEdit={() =>
+                    setMcpModal({ open: true, editing: server })
+                  }
+                  onRefresh={() => void handleRefreshMcp(server)}
+                  onLoadLogs={() => void handleLoadMcpLogs(server)}
+                  onCloseLogs={() => closeMcpLogs(server.id)}
+                  onDelete={() => {
+                    setMcpDeleteError("");
+                    setMcpDeleteTarget(server);
+                  }}
+                  onUpdateToolPolicy={(tool, patch) =>
+                    handleUpdateMcpToolPolicy(server, tool, patch)
+                  }
+                />
+              ))}
+            </ul>
+          )}
+
+          {mcpProbe ? (
+            <McpProbeResult
+              probe={mcpProbe}
+              onClose={() => setMcpProbe(null)}
+            />
           ) : null}
         </div>
       ) : (
@@ -1817,16 +1174,8 @@ export function ToolsPage() {
           id="tools-panel-skills"
           aria-labelledby="tools-tab-skills"
         >
-          <section className="card tools-section" aria-labelledby="skills-title">
-            <div className="section-head">
-              <div>
-                <h2 id="skills-title">
-                  技能 <span className="count">{skills.length}</span>
-                </h2>
-                <p className="card__sub">
-                  技能是可复用的说明 / 清单，不直接调用工具。在「新建会话」弹窗中勾选已启用技能后，其说明会注入规划、执行与问答上下文。内置技能可以编辑与停用，但不能删除。
-                </p>
-              </div>
+          {skills.length > 0 ? (
+            <div className="tools-panel-bar">
               <button
                 type="button"
                 className="btn btn--primary"
@@ -1836,157 +1185,112 @@ export function ToolsPage() {
                 新增技能
               </button>
             </div>
-            {skillsLoadError ? (
-              <Feedback kind="error">
-                {skillsLoadError}{" "}
-                <button
-                  type="button"
-                  className="btn btn--sm btn--ghost"
-                  onClick={() => void refresh(true)}
-                >
-                  重试
-                </button>
-              </Feedback>
-            ) : null}
-            {skills.length === 0 ? (
-              <EmptyBlock
-                icon="book"
-                title="还没有技能"
-                detail="点击右上角「新增技能」创建自定义技能；后端首次加载时也会自动播种内置技能。"
+          ) : null}
+
+          {skillsLoadError ? (
+            <Feedback kind="error">
+              {skillsLoadError}{" "}
+              <button
+                type="button"
+                className="btn btn--sm btn--ghost"
+                onClick={() => void refresh(true)}
+              >
+                重试
+              </button>
+            </Feedback>
+          ) : null}
+
+          {visibleSkills.length === 0 ? (
+            hasSearchQuery ? (
+              <SearchEmpty
+                label="技能"
+                onClear={() => setSearchQuery("")}
               />
             ) : (
-              <ul className="external-list">
-                {skills.map((skill) => {
-                  const busyAction = skillBusy[skill.id];
-                  const busy = Boolean(busyAction);
-                  return (
-                    <li key={skill.id} className="external-card skill-card">
-                      <div className="external-card__main">
-                        <div className="external-card__head">
-                          <h3>{skill.name}</h3>
-                          <span className="pill">
-                            {skill.builtin ? "内置" : "自定义"}
-                          </span>
-                          <span className={`pill ${skill.enabled ? "pill--ok" : ""}`}>
-                            {skill.enabled ? "已启用" : "未启用"}
-                          </span>
-                          {(skill.tags ?? []).map((tag) => (
-                            <span className="chip" key={tag}>
-                              {tag}
-                            </span>
-                          ))}
-                        </div>
-                        <p className="tool-info-card__desc">
-                          {skill.description || "暂无描述"}
-                        </p>
-                        <details className="edge-list">
-                          <summary>指令内容（instructions）</summary>
-                          <pre>{skill.instructions || "（空）"}</pre>
-                        </details>
-                        {skill.updated_at || skill.created_at ? (
-                          <p className="muted tool-info-card__hint">
-                            更新于{" "}
-                            {formatDateTime(skill.updated_at || skill.created_at)}
-                            {" · "}ID <code>{skill.id}</code>
-                          </p>
-                        ) : null}
-                      </div>
-                      <div className="external-card__actions external-card__actions--stack">
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => setSkillModal({ open: true, editing: skill })}
-                          disabled={busy}
-                        >
-                          <Icon name="edit" size={18} />
-                          编辑
-                        </button>
-                        <button
-                          type="button"
-                          className={`btn ${skill.enabled ? "btn--warn" : "btn--primary"}`}
-                          onClick={() => void handleToggleSkill(skill)}
-                          disabled={busy}
-                          aria-busy={busyAction === "toggle"}
-                        >
-                          <Icon
-                            name={
-                              busyAction === "toggle"
-                                ? "refresh"
-                                : skill.enabled
-                                  ? "close"
-                                  : "check"
-                            }
-                            size={18}
-                          />
-                          {busyAction === "toggle"
-                            ? "正在保存…"
-                            : skill.enabled
-                              ? "停用"
-                              : "启用"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--danger"
-                          onClick={() => {
-                            setSkillDeleteError("");
-                            setSkillDeleteTarget(skill);
-                          }}
-                          disabled={busy || skill.builtin}
-                          title={
-                            skill.builtin
-                              ? "内置技能不可删除（可编辑或停用）"
-                              : "删除该自定义技能"
-                          }
-                        >
-                          <Icon name="trash" size={18} />
-                          删除
-                        </button>
-                        {skill.builtin ? (
-                          <span className="muted">内置技能不可删除，可编辑或停用。</span>
-                        ) : null}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+              <CatalogEmpty
+                icon="book"
+                tone="amber"
+                title="还没有技能"
+                detail="新增一个自定义技能，保存后即可在这里管理。"
+              >
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => setSkillModal({ open: true, editing: null })}
+                >
+                  <Icon name="plus" size={18} />
+                  新增技能
+                </button>
+              </CatalogEmpty>
+            )
+          ) : (
+            <ul className="tools-card-grid">
+              {visibleSkills.map((skill) => (
+                <SkillCard
+                  key={skill.id}
+                  skill={skill}
+                  busyAction={skillBusy[skill.id]}
+                  onToggle={() => void handleToggleSkill(skill)}
+                  onEdit={() =>
+                    setSkillModal({ open: true, editing: skill })
+                  }
+                  onDelete={() => {
+                    setSkillDeleteError("");
+                    setSkillDeleteTarget(skill);
+                  }}
+                />
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
       {!loading && !loadError ? (
-        <section className="card tools-section" aria-labelledby="agent-tools-title">
-          <div className="section-head">
-            <div>
-              <h2 id="agent-tools-title">
-                Agent 可用工具 <span className="count">{agentTools.length}</span>
-              </h2>
-              <p className="card__sub">
-                启用内置工具、已启用插件与已启用 MCP 服务器工具的并集（真实可调用集合，优先读取后端{" "}
-                <code>agent_tools</code>）；停用或删除后会即时移除。
-              </p>
-            </div>
+        <details
+          className="tools-agent"
+          title="启用内置工具、插件与 MCP 工具的并集，以后端实时返回为准。"
+        >
+          <summary>
+            <span className="tools-agent__label" id="agent-tools-title">
+              <span className="tools-agent__icon" aria-hidden="true">
+                <Icon name="layers" size={18} />
+              </span>
+              <span>Agent 可用工具</span>
+              <span className="tools-agent__count">{agentTools.length}</span>
+            </span>
+            <span className="tools-agent__breakdown">
+              <span>内置 {agentKindCounts.builtin}</span>
+              <span>插件 {agentKindCounts.plugin}</span>
+              <span>MCP {agentKindCounts.mcp}</span>
+            </span>
+            <span className="tools-agent__chevron" aria-hidden="true">
+              <Icon name="chevron" size={18} />
+            </span>
+          </summary>
+          <div className="tools-agent__body">
+            {agentTools.length === 0 ? (
+              <p className="muted">当前没有可供 Agent 调用的工具。</p>
+            ) : (
+              <div className="chips">
+                {agentTools.map((tool) => (
+                  <span
+                    className="chip"
+                    key={tool.id}
+                    title={`${tool.id} · ${agentToolKindLabel(tool.kind)}`}
+                  >
+                    {tool.label}
+                    <span className="chip__sub">
+                      {agentToolKindLabel(tool.kind)}
+                    </span>
+                    {tool.label !== tool.id ? (
+                      <span className="term-en">{tool.id}</span>
+                    ) : null}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
-          {agentTools.length === 0 ? (
-            <p className="muted">当前没有可供 Agent 调用的工具。</p>
-          ) : (
-            <div className="chips">
-              {agentTools.map((tool) => (
-                <span
-                  className="chip"
-                  key={tool.id}
-                  title={`${tool.id} · ${agentToolKindLabel(tool.kind)}`}
-                >
-                  {tool.label}
-                  <span className="chip__sub">{agentToolKindLabel(tool.kind)}</span>
-                  {tool.label !== tool.id ? (
-                    <span className="term-en">{tool.id}</span>
-                  ) : null}
-                </span>
-              ))}
-            </div>
-          )}
-        </section>
+        </details>
       ) : null}
 
       <Modal
@@ -2071,6 +1375,10 @@ export function ToolsPage() {
           {mcpDeleteTarget?.env_keys?.length
             ? mcpDeleteTarget.env_keys.join("、")
             : "无"}
+          ）、HTTP Header 密钥（
+          {mcpDeleteTarget?.header_keys?.length
+            ? mcpDeleteTarget.header_keys.join("、")
+            : "无"}
           ）及其注册的 MCP 工具；已创建会话不受影响，但后续会话无法再调用这些工具。
         </p>
         {mcpDeleteError ? (
@@ -2128,6 +1436,12 @@ export function ToolsPage() {
         editing={mcpModal.editing}
         onClose={() => setMcpModal({ open: false, editing: null })}
         onSaved={handleMcpSaved}
+      />
+
+      <McpImportModal
+        open={mcpImportOpen}
+        onClose={() => setMcpImportOpen(false)}
+        onImported={handleMcpImported}
       />
 
       <SkillModal

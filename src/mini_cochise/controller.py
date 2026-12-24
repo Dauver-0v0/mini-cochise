@@ -704,7 +704,20 @@ class Controller:
                 stop_reason = "budget_exhausted"
                 summary = "budget exhausted: no executor steps remaining"
                 break
-            result = self.executor.execute(spec, max_steps=exec_limit)
+            try:
+                result = self.executor.execute(spec, max_steps=exec_limit)
+            except LLMConfigurationError as exc:
+                # Planner may be configured while the executor model is not;
+                # report a config error instead of letting it surface as a
+                # generic runner_error from the session thread wrapper.
+                self.logger.emit(
+                    "task_end",
+                    agent="controller",
+                    result_summary=f"status=config_error summary={str(exc)[:250]}",
+                )
+                stop_reason = "config_error"
+                summary = str(exc)
+                break
             if self.stop_event is not None and self.stop_event.is_set():
                 stop_reason = "stopped"
                 summary = "stopped by operator"
@@ -720,18 +733,20 @@ class Controller:
                 evidence_event=task_end_event.id or "unknown",
             )
             self._persist()
+            # Verify deterministically captured candidates before any
+            # compression LLM call: an accepted proof ends the run without
+            # spending another model call or asking the Planner to resubmit.
+            if self._verify_candidates():
+                success = True
+                stop_reason = "verifier_accepted"
+                summary = "verifier accepted a candidate proof"
+                break
             self._maybe_compress(
                 completed_rounds=round_no,
                 force_interval=(
                     round_no % self.config.compression_interval_rounds == 0
                 ),
             )
-
-            if self._verify_candidates():
-                success = True
-                stop_reason = "verifier_accepted"
-                summary = "verifier accepted a candidate proof"
-                break
             if (
                 self.task.category == CUSTOM_TASK_CATEGORY
                 and result.status == "done"
@@ -775,7 +790,11 @@ class Controller:
                     "success": success,
                     "stop_reason": stop_reason,
                     "steps_used": self.budget.steps_used,
+                    "tool_calls": self.budget.tool_calls,
+                    "prompt_tokens": self.budget.prompt_tokens,
+                    "completion_tokens": self.budget.completion_tokens,
                     "total_tokens": self.budget.total_tokens,
+                    "cost": round(self.budget.cost, 8),
                     "duration_s": duration_s,
                 },
                 ensure_ascii=False,
@@ -859,4 +878,14 @@ def run_task(
         permission_mode=permission_mode,
         skills=skills,
     )
-    return controller.run()
+    try:
+        return controller.run()
+    finally:
+        # Close any SSH SOCKS pivots opened during the run, including runs
+        # that end through an exception or stop.  Best-effort and idempotent.
+        cleanup = getattr(tools, "cleanup_pivots", None)
+        if callable(cleanup):
+            try:
+                cleanup()
+            except Exception:  # noqa: BLE001 - cleanup must never mask the run result
+                pass

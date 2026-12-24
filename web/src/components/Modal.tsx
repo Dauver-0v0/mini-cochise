@@ -10,6 +10,7 @@ export interface ModalProps {
   children: ReactNode;
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
+  className?: string;
 }
 
 export function Modal({
@@ -20,6 +21,7 @@ export function Modal({
   children,
   footer,
   size = "md",
+  className,
 }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const previousActive = useRef<Element | null>(null);
@@ -45,11 +47,13 @@ export function Modal({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        /* An inner control (for example terminal completion) may consume Esc. */
+        if (event.defaultPrevented) return;
         event.preventDefault();
         onCloseRef.current();
         return;
       }
-      if (event.key !== "Tab" || !dialogRef.current) return;
+      if (event.key !== "Tab" || event.defaultPrevented || !dialogRef.current) return;
       const nodes = Array.from(
         dialogRef.current.querySelectorAll<HTMLElement>(
           'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -98,7 +102,7 @@ export function Modal({
       />
       <div
         ref={dialogRef}
-        className={`modal modal--${size}`}
+        className={`modal modal--${size}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

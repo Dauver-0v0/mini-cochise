@@ -368,7 +368,14 @@ def test_builtin_tools_toggle_settings_and_custom_session_tool_filter(
     task = _custom_task_from_request(
         request, service, disabled_builtin_tools=["run_shell"]
     )
-    assert task.allowed_tools == ["http_request"]
+    assert task.allowed_tools == [
+        "http_request",
+        "search_github_plugins",
+        "request_plugin_install",
+        "pivot_open",
+        "pivot_close",
+        "pivot_status",
+    ]
     defaults = _custom_task_from_request(
         CreateSessionRequest(
             mode="live",
@@ -378,7 +385,15 @@ def test_builtin_tools_toggle_settings_and_custom_session_tool_filter(
         service,
         disabled_builtin_tools=["run_shell"],
     )
-    assert defaults.allowed_tools == ["read_file", "http_request"]
+    assert defaults.allowed_tools == [
+        "read_file",
+        "http_request",
+        "search_github_plugins",
+        "request_plugin_install",
+        "pivot_open",
+        "pivot_close",
+        "pivot_status",
+    ]
     with pytest.raises(ValueError):
         _custom_task_from_request(
             CreateSessionRequest(
@@ -410,7 +425,14 @@ def test_builtin_tools_toggle_settings_and_custom_session_tool_filter(
         sid = created.json()["id"]
         state = manager.get(sid)
         assert state.task_manifest is not None
-        assert state.task_manifest.allowed_tools == ["http_request"]
+        assert state.task_manifest.allowed_tools == [
+            "http_request",
+            "search_github_plugins",
+            "request_plugin_install",
+            "pivot_open",
+            "pivot_close",
+            "pivot_status",
+        ]
         _wait_terminal(client, sid)
         # Only a disabled tool requested: rejected with 400.
         assert (

@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -20,7 +21,6 @@ import {
   type SseState,
 } from "../api";
 import {
-  PERMISSION_MODE_META,
   TEAM_ROLE_PILL,
   sessionPermissionMode,
   stopReasonLabel,
@@ -54,6 +54,10 @@ export interface ChatPanelProps {
   onFollowUp: (next: SessionRecord) => void;
   onRefresh: () => void;
   onSessionUpdated?: (next: SessionRecord) => void;
+  /** Whether the hosting drawer is currently visible. */
+  drawerOpen?: boolean;
+  /** When provided, the header shows a compact close button (drawer mode). */
+  onClose?: () => void;
 }
 
 const EVENT_LABELS: Record<string, string> = {
@@ -77,6 +81,7 @@ const EVENT_LABELS: Record<string, string> = {
   team_start: "团队会诊开始",
   team_result: "团队专家结果",
   team_synthesis: "综合会诊",
+  session_policy_updated: "权限范围已更新",
 };
 
 const CONN_LABELS: Record<SseState, string> = {
@@ -386,16 +391,35 @@ function buildTimeline(
   const indexed = events.map((event, index) => ({ event, index }));
   const results = indexed.filter((entry) => entry.event.event === "tool_result");
   const usedResults = new Set<number>();
+  /* Per-tool FIFO queues of result indices replace the previous O(calls ×
+     results) scan; tool calls are visited in ascending index order, so a
+     single cursor per tool yields the exact same first-unused match. */
+  const resultsByTool = new Map<string, number[]>();
+  for (const entry of results) {
+    const tool = entry.event.tool ?? "";
+    const queue = resultsByTool.get(tool);
+    if (queue) queue.push(entry.index);
+    else resultsByTool.set(tool, [entry.index]);
+  }
+  const cursorByTool = new Map<string, number>();
 
   for (const { event: call, index: callIndex } of indexed) {
     if (call.event !== "tool_call") continue;
-    const match = results.find(
-      (entry) =>
-        !usedResults.has(entry.index) &&
-        entry.index > callIndex &&
-        (entry.event.tool ?? "") === (call.tool ?? ""),
-    );
-    if (match) usedResults.add(match.index);
+    const tool = call.tool ?? "";
+    const queue = resultsByTool.get(tool) ?? [];
+    let cursor = cursorByTool.get(tool) ?? 0;
+    while (
+      cursor < queue.length &&
+      (usedResults.has(queue[cursor]) || queue[cursor] <= callIndex)
+    ) {
+      cursor += 1;
+    }
+    const resultIndex = cursor < queue.length ? queue[cursor] : -1;
+    if (resultIndex >= 0) {
+      usedResults.add(resultIndex);
+      cursorByTool.set(tool, cursor + 1);
+    }
+    const match = resultIndex >= 0 ? indexed[resultIndex] : undefined;
     const resultText = match?.event.result_summary ?? "";
     const state: ToolState = match
       ? looksLikeFailure(resultText)
@@ -513,6 +537,16 @@ function buildTimeline(
           result: event.result_summary ?? "",
         },
       });
+    } else if (event.event === "session_policy_updated") {
+      /* 0.6.3 live policy change: keep a compact, non-blocking timeline note. */
+      items.push({
+        key: `sys-policy-${event.id ?? index}`,
+        kind: "system",
+        ts: parseTs(event.ts),
+        order: order++,
+        label: "权限范围",
+        text: "权限或范围已更新",
+      });
     }
   }
 
@@ -520,7 +554,7 @@ function buildTimeline(
   return items;
 }
 
-function MessageBubble({ message }: { message: ChatMessage }) {
+const MessageBubble = memo(function MessageBubble({ message }: { message: ChatMessage }) {
   if (message.role === "system" || message.kind === "notice") {
     return (
       <div className="chat-system" role="note">
@@ -560,9 +594,9 @@ function MessageBubble({ message }: { message: ChatMessage }) {
       ) : null}
     </div>
   );
-}
+});
 
-function ToolCallCard({ tool }: { tool: ToolItemData }) {
+const ToolCallCard = memo(function ToolCallCard({ tool }: { tool: ToolItemData }) {
   const argsPreview = tool.args.replace(/\s+/g, " ").slice(0, 72);
   return (
     <details className={`tool-card tool-card--${tool.state}`}>
@@ -609,9 +643,9 @@ function ToolCallCard({ tool }: { tool: ToolItemData }) {
       </div>
     </details>
   );
-}
+});
 
-function TeamCard({ team }: { team: TeamItemData }) {
+const TeamCard = memo(function TeamCard({ team }: { team: TeamItemData }) {
   if (team.variant === "start") {
     return (
       <section className="team-card team-card--start" aria-label="团队会诊开始">
@@ -725,9 +759,9 @@ function TeamCard({ team }: { team: TeamItemData }) {
       ) : null}
     </section>
   );
-}
+});
 
-export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
+export const ChatPanel = memo(forwardRef<ChatPanelHandle, ChatPanelProps>(
   function ChatPanel(
     {
       session,
@@ -738,6 +772,8 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
       onFollowUp,
       onRefresh,
       onSessionUpdated,
+      drawerOpen = true,
+      onClose,
     },
     ref,
   ) {
@@ -766,7 +802,6 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
     const isTerminal = TERMINAL_STATUSES.has(session.status);
     const active = !isTerminal;
     const permissionMode = sessionPermissionMode(session);
-    const permissionMeta = PERMISSION_MODE_META[permissionMode];
     const isQa = permissionMode === "qa";
 
     useEffect(() => {
@@ -906,6 +941,20 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
       if (element) element.scrollTop = element.scrollHeight;
     }, [session.id]);
 
+    /* Opening the drawer (or a new pending approval arriving) must reveal the
+       newest messages and the approval card, even if the user had scrolled up. */
+    useEffect(() => {
+      if (!drawerOpen) return;
+      const element = scrollRef.current;
+      if (!element) return;
+      stickRef.current = true;
+      const frame = window.requestAnimationFrame(() => {
+        element.scrollTop = element.scrollHeight;
+        setShowJump(false);
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }, [drawerOpen, pendingApprovals.length, session.id]);
+
     useEffect(() => {
       const element = textareaRef.current;
       if (!element) return;
@@ -1012,7 +1061,7 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
         ? "输入指令；运行中发送会排队，在下一规划轮生效…"
         : "输入新指令，将自动创建续跑会话并切换…";
     const hintText = isQa
-      ? "Enter 发送 · Shift+Enter 换行 · 仅问答模式：只读回答，不调用工具、不访问目标"
+      ? "Enter 发送 · Shift+Enter 换行 · 只读回答，不调用工具、不访问目标"
       : active
         ? "Enter 发送 · Shift+Enter 换行 · 运行中消息自动排队"
         : "Enter 发送 · Shift+Enter 换行 · 会话已结束，发送会自动续跑并切换到新会话";
@@ -1031,17 +1080,11 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
           <div className="chat-head__row">
             <div className="chat-head__title">
               <span className="chat-avatar chat-avatar--agent" aria-hidden="true">
-                <Icon name="bot" size={22} />
+                <Icon name="bot" size={20} />
               </span>
-              <div>
+              <div className="chat-head__titles">
                 <h2>
-                  Agent 对话
-                  <span
-                    className={`pill pill--perm pill--perm-${permissionMode}`}
-                    title={`${permissionMeta.hint} 权限模式在创建后不可原地切换。`}
-                  >
-                    {permissionMeta.badge}
-                  </span>
+                  <span>Agent 对话</span>
                   {localTeam ? (
                     <span className="pill pill--team chat-head__team-badge">
                       团队协作
@@ -1050,73 +1093,92 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
                 </h2>
                 <p>
                   {isQa ? (
-                    <>问答会话 · 可继续提问{session.parent_session_id ? " · 分叉" : ""}</>
+                    <>只读问答{session.parent_session_id ? " · 分叉" : ""}</>
                   ) : (
                     <>
                       {session.mode === "live" ? "实时检测" : "模拟演示"} ·{" "}
-                      {isTerminal ? "会话已结束" : "会话进行中"}
+                      {isTerminal
+                        ? "已结束"
+                        : session.status === "running"
+                          ? "运行中"
+                          : session.status === "stopping"
+                            ? "正在停止"
+                            : "进行中"}
                       {session.parent_session_id ? " · 续跑" : ""}
                     </>
                   )}
                 </p>
               </div>
             </div>
-            {isQa ? (
-              <span className="pill pill--perm-qa" title="仅问答不启动执行线程，不连接事件流">
-                只读问答
-              </span>
-            ) : (
-              <span
-                className={`conn conn--${shownSse}`}
-                role="status"
-                title="实时连接状态"
-              >
-                <span className="conn__dot" aria-hidden="true" />
-                {CONN_LABELS[shownSse]}
-              </span>
-            )}
-          </div>
-          <div className="chat-head__controls">
-            <label className="chat-control" htmlFor="chat-reasoning-effort">
-              <span>推理等级</span>
-              <select
-                id="chat-reasoning-effort"
-                value={localReasoning}
-                onChange={(event) =>
-                  handleReasoningChange(event.target.value as ReasoningEffort)
-                }
-                disabled={controlBusy !== ""}
-                aria-label="推理等级"
-              >
-                <option value="auto">自动</option>
-                <option value="low">低</option>
-                <option value="medium">中</option>
-                <option value="high">高</option>
-              </select>
-            </label>
-            {!isQa ? (
-              <label
-                className={`chat-toggle${localTeam ? " is-on" : ""}`}
-                htmlFor="chat-team-enabled"
-                title="开启后，规划器在第一轮规划前并行运行侦察员 / 渗透测试员 / 复核员团队会诊（仅实时会话）"
-              >
-                <input
-                  id="chat-team-enabled"
-                  type="checkbox"
-                  checked={localTeam}
-                  onChange={(event) => handleTeamChange(event.target.checked)}
+            <div className="chat-head__controls">
+              <label className="chat-control" htmlFor="chat-reasoning-effort">
+                <span>推理等级</span>
+                <select
+                  id="chat-reasoning-effort"
+                  value={localReasoning}
+                  onChange={(event) =>
+                    handleReasoningChange(event.target.value as ReasoningEffort)
+                  }
                   disabled={controlBusy !== ""}
-                />
-                <Icon name="team" size={16} />
-                <span>团队协作</span>
+                  aria-label="推理等级"
+                >
+                  <option value="auto">自动</option>
+                  <option value="low">低</option>
+                  <option value="medium">中</option>
+                  <option value="high">高</option>
+                </select>
               </label>
-            ) : null}
-            {controlBusy ? (
-              <span className="chat-control__saving" role="status">
-                <span className="spinner spinner--xs" aria-hidden="true" />
-                正在保存…
-              </span>
-            ) : null}
+              {!isQa ? (
+                <label
+                  className={`chat-toggle${localTeam ? " is-on" : ""}`}
+                  htmlFor="chat-team-enabled"
+                  title="第一轮规划前并行运行侦察员 / 渗透测试员 / 复核员团队会诊（仅实时会话）"
+                >
+                  <input
+                    id="chat-team-enabled"
+                    type="checkbox"
+                    checked={localTeam}
+                    onChange={(event) => handleTeamChange(event.target.checked)}
+                    disabled={controlBusy !== ""}
+                  />
+                  <Icon name="team" size={16} />
+                  <span>团队协作</span>
+                </label>
+              ) : null}
+              {controlBusy ? (
+                <span className="chat-control__saving" role="status">
+                  <span className="spinner spinner--xs" aria-hidden="true" />
+                  正在保存…
+                </span>
+              ) : null}
+            </div>
+            <div className="chat-head__aside">
+              {isQa ? (
+                <span className="pill pill--perm-qa" title="仅问答不启动执行线程，不连接事件流">
+                  只读
+                </span>
+              ) : (
+                <span
+                  className={`conn conn--${shownSse}`}
+                  role="status"
+                  title="实时连接状态"
+                >
+                  <span className="conn__dot" aria-hidden="true" />
+                  {CONN_LABELS[shownSse]}
+                </span>
+              )}
+              {onClose ? (
+                <button
+                  type="button"
+                  className="icon-btn chat-head__close"
+                  onClick={onClose}
+                  aria-label="收起对话面板"
+                  title="收起对话面板"
+                >
+                  <Icon name="close" size={18} />
+                </button>
+              ) : null}
+            </div>
           </div>
           {controlError ? (
             <p className="form-error chat-control__error" role="alert">
@@ -1133,7 +1195,7 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
         {isQa ? (
           <p className="chat-readonly-banner" role="note">
             <Icon name="book" size={16} />
-            仅问答：只基于项目、历史会话、报告与资产记录回答；不会调用工具，也不会向目标发起请求。
+            仅问答：只读回答，不调用工具、不访问目标。
           </p>
         ) : null}
 
@@ -1162,8 +1224,8 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
               <h3>{isQa ? "开始只读问答" : "还没有对话记录"}</h3>
               <p>
                 {isQa
-                  ? "仅基于项目、历史会话、报告与资产记录回答；不会调用工具，也不会访问目标。点击下方示例问题或直接输入。"
-                  : "在下方输入指令开始与 Agent 对话，或点击中间资产气泡上的快捷命令。"}
+                  ? "基于项目、历史会话、报告与资产记录回答。可直接提问或选择示例问题。"
+                  : "在下方输入指令开始与 Agent 对话，或点击气泡上的快捷命令。"}
               </p>
               <div className="chat-suggestions">
                 {suggestions.map((text) => (
@@ -1193,9 +1255,7 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
                 <ApprovalCard
                   key={item.key}
                   approval={item.approval}
-                  onDecide={(decision, reason) =>
-                    onDecideApproval(item.approval.id, decision, reason)
-                  }
+                  onDecideApproval={onDecideApproval}
                 />
               );
             }
@@ -1306,5 +1366,5 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(
         </form>
       </aside>
     );
-  },
+  }),
 );

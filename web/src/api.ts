@@ -13,7 +13,12 @@ export type SessionStatus =
   | "completed"
   | "failed"
   | "stopped";
-export type ThemeName = "obsidian" | "amber" | "mint";
+export type ThemeName =
+  | "obsidian"
+  | "amber"
+  | "mint"
+  | "mono-light"
+  | "mono-dark";
 export type ApiStyle = "openai" | "litellm";
 export type GraphNodeType =
   | "asset"
@@ -136,6 +141,13 @@ export interface ApprovalItem {
   ts: string;
   status: "pending" | "allowed" | "denied";
   reason?: string;
+  /* 0.6.3: MCP tool approval context (present for MCP tool calls). */
+  server_id?: string;
+  server_name?: string;
+  mcp_tool?: string;
+  risk?: McpRisk;
+  approval_policy?: McpApproval;
+  transport?: McpTransport;
 }
 
 export interface ReviewState {
@@ -219,6 +231,14 @@ export interface SessionPatch {
   archived?: boolean;
   team_enabled?: boolean;
   reasoning_effort?: ReasoningEffort;
+  /**
+   * 0.6.3: live policy updates. `qa` is read-only and cannot be switched in
+   * place; `sandbox` <-> `full` may be toggled at any time (including while
+   * the session is running) and takes effect immediately.
+   */
+  permission_mode?: PermissionMode;
+  /** 0.6.3: editable per-session detection scope (trimmed, deduplicated). */
+  scope?: string[];
 }
 
 export interface ForkSessionInput {
@@ -245,6 +265,82 @@ export interface AskResponse {
   answer: string;
   model?: string;
   used_model: boolean;
+}
+
+/* 0.6.3 exploit console (operator-issued commands) */
+export interface ConsoleExecInput {
+  command: string;
+  timeout_s?: number;
+  host_id?: string;
+}
+
+export interface ControlHost {
+  id: string;
+  name: string;
+  kind: "attacker" | "remote";
+  transport: "container" | "http_shell";
+  address: string;
+  status: string;
+  controlled: boolean;
+  root: string;
+  node_id?: string | null;
+  url?: string;
+  request_target?: string;
+  capabilities?: string[];
+  last_ok_at?: string | null;
+  last_error?: string;
+}
+
+export interface ControlHostCreateInput {
+  name: string;
+  url: string;
+  request_target: string;
+  root?: string;
+  node_id?: string | null;
+}
+
+export interface ControlFileEntry {
+  name: string;
+  path: string;
+  type: "dir" | "file" | "link" | "other";
+  size: number;
+  mode: string;
+  modified: number;
+}
+
+export interface ControlFileList {
+  host_id: string;
+  path: string;
+  entries: ControlFileEntry[];
+  truncated: boolean;
+}
+
+export interface ControlFileContent {
+  host_id?: string;
+  path: string;
+  size: number;
+  read_bytes: number;
+  truncated: boolean;
+  encoding: "utf-8" | "base64";
+  content: string;
+}
+
+export interface ConsoleExecResult {
+  ok: boolean;
+  tool: string;
+  command: string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  error: string | null;
+  duration_ms: number;
+  permission_mode: PermissionMode;
+  event_ids: { call?: string | null; result?: string | null };
+  events?: ApiEvent[];
+  tool_calls?: number;
+  host?: ControlHost;
+  transport?: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -288,6 +384,30 @@ export interface ReportStats {
   duration_s: number;
 }
 
+export interface ReportAttackChainItem {
+  order: number;
+  stage: string;
+  phase: string;
+  title: string;
+  summary: string;
+  tool: string;
+  where: string;
+  evidence: string[];
+}
+
+export interface ReportReproductionStep {
+  step: number;
+  stage: string;
+  title: string;
+  goal: string;
+  where: string;
+  command: string;
+  command_kind: "shell" | "http" | "tool";
+  expected: string;
+  evidence: string[];
+  tool: string;
+}
+
 export interface Report {
   session_id: string;
   project_id?: string | null;
@@ -296,6 +416,8 @@ export interface Report {
   markdown: string;
   stats: ReportStats;
   findings: string[];
+  attack_chain?: ReportAttackChainItem[];
+  reproduction_steps?: ReportReproductionStep[];
 }
 
 /* ------------------------------------------------------------------ */
@@ -528,39 +650,117 @@ export interface UnsupportedToolCategory {
 
 export type AgentToolItem = string | Record<string, unknown>;
 
-export interface McpToolInfo {
-  name: string;
-  description?: string;
-  input_schema?: Record<string, unknown> | null;
+export type McpTransport = "stdio" | "http";
+export type McpRuntime = "container" | "host";
+export type McpRisk = "read" | "active" | "exploit";
+export type McpApproval = "inherit" | "always" | "never";
+export type McpConnectionState =
+  | "starting"
+  | "ready"
+  | "error"
+  | "restarting"
+  | "stopped";
+
+/** 0.6.3: aggregated connection state for a server's persistent connections. */
+export interface McpConnection {
+  state: McpConnectionState;
+  restarts: number;
+  last_error: string;
+  latency_ms: number | null;
+  active_connections: number;
 }
 
-/** 0.6.2: public view of a stdio MCP server (`GET /api/mcp/servers`). */
+export interface McpToolInfo {
+  name: string;
+  /** 0.6.3: registered full name `mcp__<server_id>__<sanitized tool>`. */
+  full_name?: string;
+  description?: string;
+  input_schema?: Record<string, unknown> | null;
+  /* 0.6.3 per-tool policy (older backends omit these). */
+  enabled?: boolean;
+  risk?: McpRisk;
+  approval?: McpApproval;
+}
+
+/** 0.6.3: public view of an MCP server (`GET /api/mcp/servers`). */
 export interface McpServer {
   id: string;
   name: string;
+  transport?: McpTransport;
+  runtime?: McpRuntime;
   command: string;
   args: string[];
   env_keys: string[];
+  url?: string;
+  header_keys?: string[];
+  image?: string | null;
   enabled: boolean;
   timeout_s: number;
   status: "ready" | "failed" | "unknown" | string;
   last_error: string;
+  protocol_version?: string;
+  server_info?: Record<string, unknown> | null;
+  connection?: McpConnection;
   tools: McpToolInfo[];
   created_at?: string | null;
   updated_at?: string | null;
 }
 
 /**
- * 0.6.2: `POST /api/mcp/servers` / `PUT /api/mcp/servers/{id}` payload.
- * On update, omit `env` to keep the stored values; pass `{}` to clear them.
+ * `POST /api/mcp/servers` / `PUT /api/mcp/servers/{id}` payload.
+ * On update, omit `env` / `headers` to keep the stored values; pass `{}` to clear them.
+ * 0.6.3 adds `transport`, `runtime`, `url`, `headers` and `image`.
  */
 export interface McpServerInput {
   name?: string;
+  transport?: McpTransport;
+  runtime?: McpRuntime;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  image?: string | null;
   timeout_s?: number;
   enabled?: boolean;
+}
+
+export interface McpToolPolicyPatch {
+  enabled?: boolean;
+  risk?: McpRisk;
+  approval?: McpApproval;
+}
+
+export interface McpTemplate {
+  id: string;
+  name: string;
+  description: string;
+  config: Record<string, unknown>;
+}
+
+export interface McpImportInput {
+  mcpServers: Record<string, unknown>;
+  runtime?: McpRuntime;
+  timeout_s?: number;
+  probe?: boolean;
+  enabled?: boolean;
+}
+
+export interface McpImportError {
+  name: string;
+  error: string;
+}
+
+export interface McpImportResult {
+  servers: McpServer[];
+  errors: McpImportError[];
+}
+
+export interface McpLogs {
+  server_id: string;
+  connection: McpConnection;
+  stderr: string;
+  logs: string[];
 }
 
 /** 0.6.2: skill record (`GET /api/skills`). */
@@ -612,6 +812,64 @@ export interface OnboardingJob {
   tool_id: string | null;
   started_at: string | null;
   finished_at: string | null;
+}
+
+/** 0.6.3: candidate returned by natural-language GitHub plugin discovery. */
+export interface GitHubToolCandidate {
+  id: string | number;
+  name: string;
+  full_name: string;
+  repo_url: string;
+  description: string;
+  stars: number;
+  forks: number;
+  language: string;
+  license: string;
+  default_branch: string;
+  updated_at: string;
+  pushed_at: string;
+  topics: string[];
+  archived: boolean;
+  adapter_hint: string;
+  compatibility: string;
+  compatibility_label: string;
+  match_reason: string;
+  already_installed: boolean;
+  existing_tool_id: string | null;
+}
+
+/** 0.6.3: response of `POST /api/tools/discover-github`. */
+export interface GitHubToolSearchResult {
+  query: string;
+  search_query: string;
+  keywords: string[];
+  total_count: number;
+  candidates: GitHubToolCandidate[];
+}
+
+/** 0.6.3: a pending/decided plugin install request awaiting approval. */
+export interface PluginInstallRequest {
+  id: string;
+  repo_url: string;
+  full_name: string;
+  query: string;
+  reason: string;
+  source: string;
+  status: string;
+  job_id: string | null;
+  created_at: string;
+  decided_at: string | null;
+  error: string;
+  /** Optional: echoed when the request originated from an Agent session. */
+  session_id?: string | null;
+}
+
+export interface PluginInstallRequestInput {
+  repo_url: string;
+  query?: string;
+  reason?: string;
+  source?: string;
+  session_id?: string;
 }
 
 export interface AssetGraphNode {
@@ -793,8 +1051,6 @@ export const api = {
     request<{ sessions: SessionRecord[] }>(
       `/api/projects/${enc(projectId)}/sessions`,
     ),
-  getProjectMemory: (projectId: string) =>
-    request<{ memory: MemoryItem[] }>(`/api/projects/${enc(projectId)}/memory`),
   addProjectMemory: (projectId: string, body: { text: string; tags?: string[] }) =>
     request<MemoryItem>(`/api/projects/${enc(projectId)}/memory`, {
       method: "POST",
@@ -807,8 +1063,6 @@ export const api = {
     ),
   getProjectGraph: (projectId: string) =>
     request<Graph>(`/api/projects/${enc(projectId)}/graph`),
-  getProjectReport: (projectId: string) =>
-    request<Report>(`/api/projects/${enc(projectId)}/report`),
 
   /* ---------------- sessions ---------------- */
   createSession: (input: SessionCreateInput) =>
@@ -852,6 +1106,70 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content }),
     }),
+  consoleExec: (sessionId: string, input: ConsoleExecInput) =>
+    request<ConsoleExecResult>(`/api/sessions/${enc(sessionId)}/console/exec`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  /* ---------------- multi-host control terminals ---------------- */
+  listControlHosts: (sessionId: string) =>
+    request<{ hosts: ControlHost[] }>(
+      `/api/sessions/${enc(sessionId)}/control/hosts`,
+    ),
+  registerControlHost: (sessionId: string, input: ControlHostCreateInput) =>
+    request<{ host: ControlHost; hosts: ControlHost[] }>(
+      `/api/sessions/${enc(sessionId)}/control/hosts`,
+      { method: "POST", body: JSON.stringify(input) },
+    ),
+  deleteControlHost: (sessionId: string, hostId: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/sessions/${enc(sessionId)}/control/hosts/${enc(hostId)}`,
+      { method: "DELETE" },
+    ),
+  listControlFiles: (sessionId: string, hostId: string, path?: string) =>
+    request<ControlFileList>(
+      `/api/sessions/${enc(sessionId)}/control/hosts/${enc(hostId)}/files${
+        path ? `?path=${enc(path)}` : ""
+      }`,
+    ),
+  readControlFile: (
+    sessionId: string,
+    hostId: string,
+    path: string,
+    maxBytes = 512 * 1024,
+  ) =>
+    request<ControlFileContent>(
+      `/api/sessions/${enc(sessionId)}/control/hosts/${enc(hostId)}/files/content?path=${enc(path)}&max_bytes=${maxBytes}`,
+    ),
+  uploadControlFile: (
+    sessionId: string,
+    hostId: string,
+    input: { path: string; content_base64: string; overwrite?: boolean },
+  ) =>
+    request<{ host_id: string; path: string; size: number }>(
+      `/api/sessions/${enc(sessionId)}/control/hosts/${enc(hostId)}/files/upload`,
+      { method: "POST", body: JSON.stringify(input) },
+    ),
+  mkdirControl: (sessionId: string, hostId: string, path: string) =>
+    request<{ host_id: string; path: string }>(
+      `/api/sessions/${enc(sessionId)}/control/hosts/${enc(hostId)}/files/mkdir`,
+      { method: "POST", body: JSON.stringify({ path }) },
+    ),
+  deleteControlFile: (sessionId: string, hostId: string, path: string) =>
+    request<{ host_id: string; path: string; deleted: boolean }>(
+      `/api/sessions/${enc(sessionId)}/control/hosts/${enc(hostId)}/files/delete`,
+      { method: "POST", body: JSON.stringify({ path }) },
+    ),
+  renameControlFile: (
+    sessionId: string,
+    hostId: string,
+    path: string,
+    newPath: string,
+  ) =>
+    request<{ host_id: string; path: string; new_path: string; renamed: boolean }>(
+      `/api/sessions/${enc(sessionId)}/control/hosts/${enc(hostId)}/files/rename`,
+      { method: "POST", body: JSON.stringify({ path, new_path: newPath }) },
+    ),
   getSessionGraph: (sessionId: string) =>
     request<Graph>(`/api/sessions/${enc(sessionId)}/graph`),
   getSessionReport: (sessionId: string) =>
@@ -976,9 +1294,31 @@ export const api = {
     request<McpServer>(`/api/mcp/servers/${enc(serverId)}/refresh`, {
       method: "POST",
     }),
+  updateMcpToolPolicy: (
+    serverId: string,
+    toolName: string,
+    patch: McpToolPolicyPatch,
+  ) =>
+    request<McpServer>(
+      `/api/mcp/servers/${enc(serverId)}/tools/${enc(toolName)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      },
+    ),
+  getMcpLogs: (serverId: string, limit = 200) =>
+    request<McpLogs>(
+      `/api/mcp/servers/${enc(serverId)}/logs?limit=${enc(String(limit))}`,
+    ),
+  listMcpTemplates: () =>
+    request<{ templates: McpTemplate[] }>("/api/mcp/templates"),
+  importMcpServers: (input: McpImportInput) =>
+    request<McpImportResult>("/api/mcp/import", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 
   /* ---------------- tools ---------------- */
-  getTools: () => request<{ tools: ToolInfo[] }>("/api/tools"),
   getToolsWithExternal: () =>
     request<ToolsResponse>("/api/tools"),
   onboardTool: (repoUrl: string) =>
@@ -994,6 +1334,33 @@ export const api = {
     request<{ job_id: string; status: string }>(
       `/api/tools/onboarding/${enc(jobId)}/retry`,
       { method: "POST" },
+    ),
+  discoverGitHubTools: (input: { query: string; limit?: number }) =>
+    request<GitHubToolSearchResult>("/api/tools/discover-github", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  listPluginInstallRequests: () =>
+    request<{ requests: PluginInstallRequest[] }>(
+      "/api/tools/install-requests",
+    ),
+  createPluginInstallRequest: (input: PluginInstallRequestInput) =>
+    request<PluginInstallRequest>("/api/tools/install-requests", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  approvePluginInstallRequest: (requestId: string) =>
+    request<PluginInstallRequest>(
+      `/api/tools/install-requests/${enc(requestId)}/approve`,
+      { method: "POST" },
+    ),
+  rejectPluginInstallRequest: (requestId: string, reason?: string) =>
+    request<PluginInstallRequest>(
+      `/api/tools/install-requests/${enc(requestId)}/reject`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
     ),
   enableTool: (toolId: string) =>
     request<ExternalTool>(`/api/tools/${enc(toolId)}/enable`, {
@@ -1013,8 +1380,6 @@ export const api = {
   getAssets: () => request<{ assets: AssetInfo[] }>("/api/assets"),
   getAssetGraph: (assetId: string) =>
     request<AssetGraph>(`/api/assets/${enc(assetId)}/graph`),
-  getArtifacts: () =>
-    request<{ artifacts: Array<Record<string, unknown>> }>("/api/artifacts"),
   getRecords: () => request<RecordsResponse>("/api/records"),
   recordsExportUrl: "/api/records/export",
   getFailures: () => request<{ failures: FailureInfo[] }>("/api/failures"),

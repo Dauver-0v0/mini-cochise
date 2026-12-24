@@ -46,8 +46,16 @@ export function applyAppearance(
   fontScale: number | undefined,
 ) {
   const root = document.documentElement;
-  const nextTheme: ThemeName =
-    theme === "amber" || theme === "mint" ? theme : "obsidian";
+  const themes: ThemeName[] = [
+    "obsidian",
+    "amber",
+    "mint",
+    "mono-light",
+    "mono-dark",
+  ];
+  const nextTheme: ThemeName = themes.includes(theme as ThemeName)
+    ? (theme as ThemeName)
+    : "obsidian";
   root.dataset.theme = nextTheme;
   root.style.setProperty("--font-scale", String(clampFontScale(fontScale ?? 1)));
 }
@@ -121,7 +129,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [reloadSettings]);
 
   const setWorkspace = useCallback((next: WorkspaceSnapshot) => {
-    setWorkspaceState(next);
+    /* Callers preserve referential identity for unchanged project/session
+       payloads; keep the previous snapshot then so the provider (and every
+       consumer of useApp) skips the re-render. */
+    setWorkspaceState((previous) =>
+      previous.projectId === next.projectId &&
+      previous.project === next.project &&
+      previous.sessions === next.sessions &&
+      previous.activeSessionId === next.activeSessionId
+        ? previous
+        : next,
+    );
   }, []);
 
   const rememberContext = useCallback(
@@ -134,10 +152,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  /* Keep the sidebar populated on pages that do not load the project themselves. */
+  /* Keep the sidebar populated on pages that do not load the project themselves.
+     Workspace routes fetch the project/sessions and publish them via
+     setWorkspace, so skip the fallback load there to avoid duplicate startup
+     requests (the report route keeps it because ReportPage does not publish). */
   useEffect(() => {
     if (!lastProjectId) return;
     if (workspace.project && workspace.project.id === lastProjectId) return;
+    const path = typeof window !== "undefined" ? window.location.pathname : "";
+    const workspaceOwnsContext =
+      path.startsWith("/projects/") ||
+      (path.startsWith("/sessions/") && !path.endsWith("/report"));
+    if (workspaceOwnsContext) return;
     let cancelled = false;
     Promise.all([
       api.getProject(lastProjectId),

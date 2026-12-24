@@ -1,8 +1,14 @@
 /**
- * Central UI label maps for Mini Cochise 0.6.2.
+ * Central UI label maps for Mini Cochise 0.6.4.
  * Backend field / enum values stay English; only UI copy is mapped here.
  */
-import type { PermissionMode, SessionRecord, ToolInfo } from "./api";
+import type {
+  McpApproval,
+  McpRisk,
+  PermissionMode,
+  SessionRecord,
+  ToolInfo,
+} from "./api";
 import { sessionStatusLabel } from "./components/ui";
 
 /* ------------------------------------------------------------------ */
@@ -49,8 +55,9 @@ export function normalizePermissionMode(value: unknown): PermissionMode | null {
 }
 
 /**
- * Reads the session's immutable permission mode. Legacy sessions without the
- * field fall back to the contract rule: roe.require_confirmation -> sandbox,
+ * Reads the session's current permission mode (non-QA sessions may switch
+ * between sandbox and full while running). Legacy sessions without the field
+ * fall back to the contract rule: roe.require_confirmation -> sandbox,
  * otherwise full; when no snapshot exists default to sandbox.
  */
 export function sessionPermissionMode(
@@ -120,6 +127,12 @@ const TOOL_LABELS: Record<string, string> = {
   read_file: "读取文件",
   http_request: "发送 HTTP 请求",
   submit_proof: "提交验证结果",
+  control_file_list: "浏览受控目录",
+  control_file_read: "读取受控文件",
+  control_file_upload: "上传/写入受控文件",
+  control_file_mkdir: "新建受控目录",
+  control_file_delete: "删除受控文件",
+  control_file_rename: "重命名受控文件",
 };
 
 export function toolDisplayName(name?: string | null): string {
@@ -345,6 +358,131 @@ export function mcpToolFullName(serverId: string, toolName: string): string {
 }
 
 /* ------------------------------------------------------------------ */
+/* 0.6.3 MCP transport / runtime / risk / approval / connection        */
+/* ------------------------------------------------------------------ */
+
+export type PillTone = "ok" | "warn" | "bad" | "accent" | "";
+
+/** Maps a tone returned by the helpers below to a pill modifier class. */
+export function pillToneClass(tone?: PillTone | string | null): string {
+  return tone ? `pill--${tone}` : "";
+}
+
+const MCP_TRANSPORT_LABELS: Record<string, string> = {
+  stdio: "stdio",
+  http: "HTTP",
+};
+
+export function mcpTransportLabel(transport?: string | null): string {
+  const raw = (transport ?? "").trim();
+  if (!raw) return "stdio";
+  return MCP_TRANSPORT_LABELS[raw.toLowerCase()] ?? raw;
+}
+
+export function mcpTransportTone(transport?: string | null): PillTone {
+  return (transport ?? "").trim().toLowerCase() === "http" ? "accent" : "";
+}
+
+const MCP_RUNTIME_LABELS: Record<string, string> = {
+  container: "容器",
+  host: "宿主机",
+};
+
+export function mcpRuntimeLabel(runtime?: string | null): string {
+  const raw = (runtime ?? "").trim();
+  if (!raw) return "容器";
+  return MCP_RUNTIME_LABELS[raw.toLowerCase()] ?? raw;
+}
+
+export function mcpRuntimeTone(runtime?: string | null): PillTone {
+  const key = (runtime ?? "").trim().toLowerCase();
+  if (!key || key === "container") return "ok";
+  if (key === "host") return "warn";
+  return "";
+}
+
+const MCP_RISK_LABELS: Record<McpRisk, string> = {
+  read: "只读",
+  active: "主动",
+  exploit: "利用",
+};
+
+export function mcpRiskLabel(risk?: string | null): string {
+  const raw = (risk ?? "").trim();
+  if (!raw) return "未设置";
+  return MCP_RISK_LABELS[raw.toLowerCase() as McpRisk] ?? raw;
+}
+
+export function mcpRiskTone(risk?: string | null): PillTone {
+  const key = (risk ?? "").trim().toLowerCase();
+  if (key === "read") return "ok";
+  if (key === "active") return "warn";
+  if (key === "exploit") return "bad";
+  return "";
+}
+
+export const MCP_RISK_OPTIONS: ReadonlyArray<{
+  value: McpRisk;
+  label: string;
+  hint: string;
+}> = [
+  { value: "read", label: "只读 · read", hint: "只读类工具；inherit 策略下自动允许" },
+  { value: "active", label: "主动 · active", hint: "产生交互或状态变化；inherit 策略下需审批" },
+  { value: "exploit", label: "利用 · exploit", hint: "高风险利用类工具；inherit 策略下需审批" },
+];
+
+const MCP_APPROVAL_LABELS: Record<McpApproval, string> = {
+  inherit: "继承风险",
+  always: "总是审批",
+  never: "从不审批",
+};
+
+export function mcpApprovalLabel(approval?: string | null): string {
+  const raw = (approval ?? "").trim();
+  if (!raw) return "继承风险";
+  return MCP_APPROVAL_LABELS[raw.toLowerCase() as McpApproval] ?? raw;
+}
+
+export function mcpApprovalTone(approval?: string | null): PillTone {
+  const key = (approval ?? "").trim().toLowerCase();
+  if (key === "always") return "warn";
+  if (key === "never") return "accent";
+  return "";
+}
+
+export const MCP_APPROVAL_OPTIONS: ReadonlyArray<{
+  value: McpApproval;
+  label: string;
+  hint: string;
+}> = [
+  { value: "inherit", label: "继承风险 · inherit", hint: "read 自动允许；active / exploit 需审批" },
+  { value: "always", label: "总是审批 · always", hint: "沙箱模式下每次调用都需要人工审批" },
+  { value: "never", label: "从不审批 · never", hint: "沙箱模式下也直接允许（仍受 scope / 白名单 / 容器边界约束）" },
+];
+
+const MCP_CONNECTION_LABELS: Record<string, string> = {
+  starting: "连接中",
+  ready: "已连接",
+  error: "连接错误",
+  restarting: "重连中",
+  stopped: "未连接",
+};
+
+export function mcpConnectionLabel(state?: string | null): string {
+  const raw = (state ?? "").trim();
+  if (!raw) return "未连接";
+  return MCP_CONNECTION_LABELS[raw.toLowerCase()] ?? raw;
+}
+
+export function mcpConnectionTone(state?: string | null): PillTone {
+  const key = (state ?? "").trim().toLowerCase();
+  if (key === "ready") return "ok";
+  if (key === "starting" || key === "restarting") return "warn";
+  if (key === "error") return "bad";
+  return "";
+}
+
+/* ------------------------------------------------------------------ */
 /* Team roles                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -354,24 +492,11 @@ const TEAM_ROLE_LABELS: Record<string, string> = {
   reviewer: "复核员 · 证据与风险复核",
 };
 
-const TEAM_ROLE_SHORT: Record<string, string> = {
-  scout: "侦察员",
-  pentester: "渗透测试员",
-  reviewer: "复核员",
-};
-
 export function teamRoleLabel(role?: string | null): string {
   const value = (role ?? "").trim();
   if (!value) return "团队成员";
   const key = value.toLowerCase();
   return TEAM_ROLE_LABELS[key] ?? value;
-}
-
-export function teamRoleShort(role?: string | null): string {
-  const value = (role ?? "").trim();
-  if (!value) return "团队成员";
-  const key = value.toLowerCase();
-  return TEAM_ROLE_SHORT[key] ?? value;
 }
 
 export const TEAM_ROLE_PILL = "侦察员 / 渗透测试员 / 复核员";

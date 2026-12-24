@@ -34,4 +34,6 @@
 - 如果任务允许 `submit_proof`，`allowed_tools` 必须包含 `submit_proof`，因为最终结果只由本地 verifier 判定；
 - `max_executor_steps` 是 1–100 的整数，且不应超过剩余预算；
 - 优先选择能尽快收集证据并提交 proof 的最小步骤；
+- 遇到登录页、命令注入页等 HTML 表单时：计划使用 `http_request` 的 `auto_form: true` 和固定 `cookie_jar`，先 GET 建立会话，再 POST 只填业务字段（如 username/password/ip），让工具自动补全隐藏字段与提交按钮；不要手工长脚本拼 CSRF 或漏 `Submit`；
+- 一旦工具输出已出现 token 候选，不要重新登录、重复枚举或改去写探针脚本；token_hash 任务由运行时确定性捕获候选并交 verifier，Planner 不应浪费轮次重做已成功的步骤；
 - 若已有失败尝试，不要在没有新参数或新假设时重复同一动作。

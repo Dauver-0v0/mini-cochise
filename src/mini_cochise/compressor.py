@@ -202,6 +202,7 @@ class Compressor:
                 ),
             },
         ]
+        response = None
         try:
             response = self.client.complete(
                 "compressor",
@@ -215,6 +216,11 @@ class Compressor:
             output, dropped_facts, dropped_attempts = self._deterministic(kb, valid)
             return CompressionResult(
                 output=output,
+                # A provider response that arrived but failed validation still
+                # consumed tokens/cost; keep its usage in the fallback result so
+                # the controller budget does not under-count it.
+                usage=response.usage if response is not None else LLMUsage(),
+                model=response.model if response is not None else None,
                 dropped_facts=dropped_facts,
                 dropped_attempts=dropped_attempts,
                 fallback_used=True,

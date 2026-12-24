@@ -1,0 +1,72 @@
+{
+  "started_at": "2026-12-22T22:03:05+08:00",
+  "base_url": "http://127.0.0.1:9170",
+  "target_port_open_before": true,
+  "precondition": {
+    "port_open": false,
+    "attacker_curl_returncode": 7,
+    "attacker_curl_output": "000 curl: (7) Failed to connect to 192.168.132.11 port 8081 after 2035 ms: Could not connect to server"
+  },
+  "project_id": "proj-e8520fd641",
+  "session_id": "sess-20261222-140312-38ce05",
+  "project_url": "http://127.0.0.1:9170/projects/proj-e8520fd641",
+  "session_url": "http://127.0.0.1:9170/projects/proj-e8520fd641/sessions/sess-20261222-140312-38ce05",
+  "report_url": "http://127.0.0.1:9170/sessions/sess-20261222-140312-38ce05/report",
+  "copied_log": "F:\\homework\\大语言模型\\mini-cochise\\logs\\projects\\proj-e8520fd641\\sessions\\sess-20261222-140312-38ce05.jsonl",
+  "terminal_status": "completed",
+  "success": true,
+  "stop_reason": "verifier_accepted",
+  "steps_used": 3,
+  "tool_calls": 3,
+  "prompt_tokens": 7708,
+  "completion_tokens": 4738,
+  "total_tokens": 12446,
+  "cost": 0.00356623,
+  "duration_s": 33.563,
+  "summary": "",
+  "event_count": 24,
+  "report_chain_steps": 2,
+  "report_repro_steps": 2,
+  "budget_after": {
+    "budget_tokens": 60000,
+    "budget_cost": 0.5
+  },
+  "restore": {
+    "start": "cve-2021-41773-apache-1",
+    "port_8081_open": true,
+    "attacker_curl": {
+      "returncode": 0,
+      "output": "200"
+    },
+    "attacker_curl_ok": true,
+    "container_status": "running unless-stopped"
+  },
+  "finished_at": "2026-12-22T22:03:48+08:00",
+  "review_status": "confirmed",
+  "report_generated_at": "2026-12-22T14:13:42.771525+00:00",
+  "project_usage": {
+    "budget_tokens": 60000,
+    "budget_cost": 0.5,
+    "usage": {
+      "total_tokens": 12446,
+      "total_cost": 0.00356623,
+      "session_count": 1,
+      "running_sessions": 0
+    }
+  },
+  "snapshot_target": "http://192.168.132.11:8081",
+  "artifacts": {
+    "markdown": "docs/p12-live/P12-live-report.md",
+    "pdf": "docs/p12-live/P12-live-report.pdf",
+    "html": "docs/p12-live/P12-live-report.html",
+    "screenshots": [
+      "P12-live-overview.png",
+      "P12-live-chain.png",
+      "P12-live-repro.png",
+      "P12-live-workspace.png"
+    ],
+    "jsonl": "docs/p12-live/run.jsonl",
+    "events": "docs/p12-live/events.json",
+    "report_json": "docs/p12-live/report.json"
+  }
+}

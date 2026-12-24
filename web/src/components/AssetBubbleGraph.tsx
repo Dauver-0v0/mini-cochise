@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -12,6 +13,13 @@ import {
 } from "react";
 import type { Graph, GraphEdge, GraphNode } from "../api";
 import { EmptyBlock, ErrorBlock, Icon, LoadingBlock } from "./ui";
+import {
+  clearBubbleLayout,
+  loadBubbleLayout,
+  nodeSignature,
+  saveBubbleLayout,
+  type BubbleLayoutPoint,
+} from "./bubbleLayoutStorage";
 
 export interface AssetBubbleGraphProps {
   graph: Graph | null;
@@ -21,8 +29,16 @@ export interface AssetBubbleGraphProps {
   selectedId: string | null;
   onSelect: (node: GraphNode | null) => void;
   onCommand?: (prompt: string) => void;
+  /** Open the multi-host control terminal focused on this host node. */
+  onOpenConsole?: (node: GraphNode) => void;
   commandDisabled?: boolean;
   emptyHint?: ReactNode;
+  /**
+   * Stable logical key for local hand-layout persistence, e.g. `project:<id>`
+   * for project graphs and `session:<id>` for standalone session graphs.
+   * Omit (or pass null) to keep layouts in memory only.
+   */
+  storageKey?: string | null;
 }
 
 export interface NodeTypeMeta {
@@ -334,7 +350,22 @@ type DragState =
       moved: boolean;
     };
 
-export function AssetBubbleGraph({
+type LayoutNoticeKind = "saved" | "restored" | "reset" | "warn";
+
+interface LayoutNotice {
+  kind: LayoutNoticeKind;
+  text: string;
+}
+
+/** Everything the force-directed layout depends on (labels/meta do not affect it). */
+function layoutSignature(nodes: GraphNode[], edges: GraphEdge[]): string {
+  let signature = "";
+  for (const node of nodes) signature += `${node.id}\u0001${node.type}\u0002`;
+  for (const edge of edges) signature += `${edge.source}\u0001${edge.target}\u0002`;
+  return signature;
+}
+
+function AssetBubbleGraphImpl({
   graph,
   loading,
   error,
@@ -342,8 +373,10 @@ export function AssetBubbleGraph({
   selectedId,
   onSelect,
   onCommand,
+  onOpenConsole,
   commandDisabled = false,
   emptyHint,
+  storageKey = null,
 }: AssetBubbleGraphProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
@@ -359,9 +392,13 @@ export function AssetBubbleGraph({
   const [typeFilter, setTypeFilter] = useState<Set<string>>(new Set());
   const [commandText, setCommandText] = useState("");
   const [sent, setSent] = useState("");
+  const [layoutNotice, setLayoutNotice] = useState<LayoutNotice | null>(null);
+  const [hasSavedLayout, setHasSavedLayout] = useState(false);
   const arrowId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const commandInputId = useId();
 
+  const normalizedStorageKey =
+    typeof storageKey === "string" && storageKey.trim() ? storageKey.trim() : null;
   const nodes = useMemo(() => graph?.nodes ?? [], [graph]);
   const edges = useMemo(() => graph?.edges ?? [], [graph]);
   const layoutNodes = useMemo(
@@ -375,17 +412,32 @@ export function AssetBubbleGraph({
     () => new Set(layoutNodes.map((node) => node.id)),
     [layoutNodes],
   );
-  const layoutEdges = useMemo(
-    () =>
-      edges.filter(
-        (edge) => layoutIds.has(edge.source) && layoutIds.has(edge.target),
-      ),
-    [edges, layoutIds],
+  /* Only nodes currently passing the type filter are framed by fitView(). */
+  const visibleIdsRef = useRef<Set<string>>(layoutIds);
+  visibleIdsRef.current = layoutIds;
+  /* The force layout is the most expensive computation here (O(n² × passes)).
+     Graph polls return fresh arrays for metadata-only changes; cache the last
+     layout by structure so those updates neither recompute positions nor
+     reset the positions-state effect below. The layout is always computed for
+     the complete node set: type filters only decide what is drawn, so hidden
+     nodes keep the same coordinates (and saved hand positions) when shown. */
+  const layoutSignatureValue = useMemo(
+    () => layoutSignature(nodes, edges),
+    [nodes, edges],
   );
-  const computed = useMemo(
-    () => computeBubbleLayout(layoutNodes, layoutEdges),
-    [layoutNodes, layoutEdges],
-  );
+  const layoutCacheRef = useRef<{
+    signature: string;
+    layout: Map<string, LayoutNode>;
+  } | null>(null);
+  const computed = useMemo(() => {
+    const cached = layoutCacheRef.current;
+    if (cached && cached.signature === layoutSignatureValue) return cached.layout;
+    const layout = computeBubbleLayout(nodes, edges);
+    layoutCacheRef.current = { signature: layoutSignatureValue, layout };
+    return layout;
+  }, [nodes, edges, layoutSignatureValue]);
+  /* Hand-layout signature: every node's id + type only (no metadata/edges). */
+  const nodeSignatureValue = useMemo(() => nodeSignature(nodes), [nodes]);
 
   /* Large project graphs are dominated by evidence/KB bookkeeping nodes.
      Start with the attack-surface view and keep the one-click "全部类型"
@@ -431,13 +483,31 @@ export function AssetBubbleGraph({
   }, []);
 
   /* ---------- view helpers ---------- */
+  const flashLayoutNotice = useCallback((notice: LayoutNotice) => {
+    setLayoutNotice(notice);
+  }, []);
+
+  /* Auto-dismiss the transient layout hint; a fresh notice restarts the timer. */
+  useEffect(() => {
+    if (!layoutNotice) return;
+    const timer = window.setTimeout(
+      () => setLayoutNotice(null),
+      layoutNotice.kind === "warn" ? 5000 : 2800,
+    );
+    return () => window.clearTimeout(timer);
+  }, [layoutNotice]);
+
   const fitView = useCallback(
     (positionMap?: Map<string, LayoutNode>) => {
       const map = positionMap ?? positionsRef.current;
       const element = containerRef.current;
       const width = element?.clientWidth || size.w || 900;
       const height = element?.clientHeight || size.h || 600;
-      const points = Array.from(map.values());
+      /* Frame only the nodes passing the current type filter. */
+      const visible = visibleIdsRef.current;
+      const points = Array.from(map.values()).filter((point) =>
+        visible.has(point.id),
+      );
       if (points.length === 0) {
         const next = { x: 0, y: 0, k: 1 };
         viewRef.current = next;
@@ -495,40 +565,206 @@ export function AssetBubbleGraph({
     fitView();
   };
 
-  const relayout = () => {
+  const savedFlagRef = useRef(false);
+  const markSavedLayout = useCallback((value: boolean) => {
+    savedFlagRef.current = value;
+    setHasSavedLayout(value);
+  }, []);
+
+  /* Save the whole node map after a completed node drag. */
+  const persistManualLayout = useCallback(() => {
+    const key = normalizedStorageKey;
+    if (!key) return;
+    const record: Record<string, BubbleLayoutPoint> = {};
+    for (const node of nodes) {
+      const position = positionsRef.current.get(node.id);
+      if (position && Number.isFinite(position.x) && Number.isFinite(position.y)) {
+        record[node.id] = { x: position.x, y: position.y };
+      }
+    }
+    if (Object.keys(record).length === 0) return;
+    if (saveBubbleLayout(key, nodeSignatureValue, record)) {
+      markSavedLayout(true);
+      flashLayoutNotice({ kind: "saved", text: "布局已保存" });
+    } else {
+      flashLayoutNotice({
+        kind: "warn",
+        text: "本地存储不可用，布局未保存",
+      });
+    }
+  }, [
+    flashLayoutNotice,
+    markSavedLayout,
+    nodeSignatureValue,
+    nodes,
+    normalizedStorageKey,
+  ]);
+
+  /* "重新布局": discard the saved hand layout, auto-place every node + fit. */
+  const relayout = useCallback(() => {
     const fresh = computeBubbleLayout(nodes, edges);
     positionsRef.current = fresh;
     setPositions(new Map(fresh));
     userInteractedRef.current = false;
+    if (normalizedStorageKey) clearBubbleLayout(normalizedStorageKey);
+    markSavedLayout(false);
+    flashLayoutNotice({
+      kind: "reset",
+      text: normalizedStorageKey
+        ? "已重新布局，手工布局已清除"
+        : "已重新布局",
+    });
     window.requestAnimationFrame(() => fitView(fresh));
-  };
+  }, [
+    edges,
+    fitView,
+    flashLayoutNotice,
+    markSavedLayout,
+    nodes,
+    normalizedStorageKey,
+  ]);
 
-  /* fit on first layout / when new nodes arrive before manual interaction */
+  /*
+   * Reconcile positions whenever the graph scope changes:
+   *  - key change (project/session switch): rebuild from that key's saved
+   *    hand layout when the node signature matches, otherwise auto positions.
+   *  - node set/type change under the same key: keep positions of surviving
+   *    nodes, place new nodes automatically and drop the now-stale saved
+   *    record (loadBubbleLayout removes signature-mismatched entries).
+   *  - metadata / edge-only polls: keep every existing position untouched.
+   * The restored map is rebuilt from scratch, so React StrictMode's double
+   * effect run is idempotent and cannot corrupt or lose a saved layout.
+   */
+  const layoutScopeRef = useRef<{ key: string | null; signature: string } | null>(
+    null,
+  );
   useEffect(() => {
     if (!graph) {
+      layoutScopeRef.current = null;
       positionsRef.current = new Map();
       setPositions(new Map());
       userInteractedRef.current = false;
+      markSavedLayout(false);
+      setLayoutNotice(null);
       return;
     }
+    const previousScope = layoutScopeRef.current;
+    const keyChanged =
+      !previousScope || previousScope.key !== normalizedStorageKey;
+    const signatureChanged =
+      !previousScope || previousScope.signature !== nodeSignatureValue;
+    const structureChanged = keyChanged || signatureChanged;
     const previous = positionsRef.current;
-    const wasEmpty = previous.size === 0;
+    const hadSavedLayout = savedFlagRef.current;
+    let saved: Map<string, BubbleLayoutPoint> | null = null;
+    if (structureChanged && normalizedStorageKey) {
+      /* Signature mismatch or corrupt data is cleared inside loadBubbleLayout. */
+      saved = loadBubbleLayout(normalizedStorageKey, nodeSignatureValue);
+    }
     const next = new Map<string, LayoutNode>();
     let added = false;
-    computed.forEach((position, id) => {
-      const existing = previous.get(id);
-      if (existing) next.set(id, existing);
-      else {
-        next.set(id, position);
+    let restored = 0;
+    for (const node of nodes) {
+      const base = computed.get(node.id);
+      if (!base) continue;
+      if (keyChanged) {
+        const point = saved?.get(node.id);
+        if (point) {
+          restored += 1;
+          next.set(node.id, { ...base, x: point.x, y: point.y });
+        } else {
+          next.set(node.id, base);
+        }
+        continue;
+      }
+      const existing = previous.get(node.id);
+      if (existing) {
+        next.set(node.id, existing);
+      } else {
+        const point = saved?.get(node.id);
+        if (point) {
+          restored += 1;
+          next.set(node.id, { ...base, x: point.x, y: point.y });
+        } else {
+          next.set(node.id, base);
+        }
         added = true;
       }
-    });
-    positionsRef.current = next;
-    setPositions(next);
-    if (next.size > 0 && (wasEmpty || (added && !userInteractedRef.current))) {
+    }
+    layoutScopeRef.current = {
+      key: normalizedStorageKey,
+      signature: nodeSignatureValue,
+    };
+    const unchanged =
+      !structureChanged && !added && next.size === previous.size;
+    if (!unchanged) {
+      positionsRef.current = next;
+      setPositions(next);
+    }
+
+    const staleRecordCleared =
+      !keyChanged &&
+      signatureChanged &&
+      Boolean(normalizedStorageKey) &&
+      hadSavedLayout &&
+      restored === 0;
+
+    if (keyChanged) {
+      markSavedLayout(restored > 0);
+      if (restored > 0) {
+        flashLayoutNotice({
+          kind: "restored",
+          text: `已恢复手工布局 · ${restored} 个节点`,
+        });
+      } else {
+        setLayoutNotice(null);
+      }
+      userInteractedRef.current = false;
+      if (next.size > 0) {
+        window.requestAnimationFrame(() => fitView(next));
+      }
+    } else if (signatureChanged) {
+      if (restored > 0) {
+        markSavedLayout(true);
+        flashLayoutNotice({
+          kind: "restored",
+          text: `已恢复手工布局 · ${restored} 个节点`,
+        });
+      } else if (staleRecordCleared) {
+        markSavedLayout(false);
+        flashLayoutNotice({
+          kind: "warn",
+          text: "节点已变化，旧的手工布局已清除",
+        });
+      }
+      if (added && !userInteractedRef.current) {
+        window.requestAnimationFrame(() => fitView(next));
+      } else if (previous.size === 0 && next.size > 0) {
+        userInteractedRef.current = false;
+        window.requestAnimationFrame(() => fitView(next));
+      }
+    } else if (added && !userInteractedRef.current) {
       window.requestAnimationFrame(() => fitView(next));
     }
-  }, [computed, graph, fitView]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    computed,
+    fitView,
+    flashLayoutNotice,
+    graph,
+    markSavedLayout,
+    nodeSignatureValue,
+    nodes,
+    normalizedStorageKey,
+  ]);
+
+  /* Re-frame when the type filter changes (only if the user hasn't panned/zoomed). */
+  useEffect(() => {
+    if (!layoutScopeRef.current) return;
+    if (userInteractedRef.current) return;
+    if (positionsRef.current.size === 0) return;
+    fitView();
+  }, [layoutIds, fitView]);
 
   /* keep the graph framed after container resize until the user pans/zooms */
   useEffect(() => {
@@ -663,11 +899,23 @@ export function AssetBubbleGraph({
       /* ignore */
     }
     if (cancelled) return;
-    if (drag.mode === "node" && !drag.moved) {
-      onSelect(nodeById.get(drag.id) ?? null);
-    } else if (drag.mode === "pan" && !drag.moved) {
-      onSelect(null);
+    if (drag.mode === "node") {
+      if (!drag.moved) {
+        onSelect(nodeById.get(drag.id) ?? null);
+        return;
+      }
+      /* Persist only when the node really ended up somewhere else. */
+      const settled = positionsRef.current.get(drag.id);
+      if (
+        settled &&
+        (Math.abs(settled.x - drag.origX) > 0.01 ||
+          Math.abs(settled.y - drag.origY) > 0.01)
+      ) {
+        persistManualLayout();
+      }
+      return;
     }
+    if (!drag.moved) onSelect(null);
   };
 
   /* ---------- filtering ---------- */
@@ -678,26 +926,74 @@ export function AssetBubbleGraph({
     return Array.from(present).sort((a, b) => typeOrder(a) - typeOrder(b));
   }, [nodes]);
 
-  const typeOk = (node: GraphNode) =>
-    typeFilter.size === 0 || typeFilter.has(node.type);
-  const queryOk = (node: GraphNode) => {
-    if (!q) return true;
-    let metaText = "";
-    if (node.meta !== undefined && node.meta !== null) {
-      metaText =
-        typeof node.meta === "string" ? node.meta : JSON.stringify(node.meta);
+  /* Serializing node metadata once per graph (instead of per keystroke ×
+     node) keeps search responsive on large graphs. */
+  const nodeSearchText = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of nodes) {
+      let metaText = "";
+      if (node.meta !== undefined && node.meta !== null) {
+        if (typeof node.meta === "string") {
+          metaText = node.meta;
+        } else {
+          try {
+            metaText = JSON.stringify(node.meta);
+          } catch {
+            metaText = String(node.meta);
+          }
+        }
+      }
+      map.set(
+        node.id,
+        [node.label, node.id, node.type, node.details ?? "", metaText]
+          .join(" ")
+          .toLowerCase(),
+      );
     }
-    return [node.label, node.id, node.type, node.details ?? "", metaText]
-      .join(" ")
-      .toLowerCase()
-      .includes(q);
-  };
-  const matchedCount = nodes.filter((node) => typeOk(node) && queryOk(node)).length;
-  const visibleEdges = edges.filter((edge) => {
-    const source = nodeById.get(edge.source);
-    const target = nodeById.get(edge.target);
-    return Boolean(source && target && typeOk(source) && typeOk(target));
-  });
+    return map;
+  }, [nodes]);
+  const queryOk = (node: GraphNode) =>
+    !q || (nodeSearchText.get(node.id) ?? "").includes(q);
+  const filteredNodes = useMemo(
+    () =>
+      typeFilter.size === 0
+        ? nodes
+        : nodes.filter((node) => typeFilter.has(node.type)),
+    [nodes, typeFilter],
+  );
+  const matchedCount = useMemo(
+    () => filteredNodes.filter((node) => queryOk(node)).length,
+    // queryOk is a pure function of q + nodeSearchText.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [filteredNodes, nodeSearchText, q],
+  );
+  const visibleEdges = useMemo(
+    () =>
+      edges.filter((edge) => {
+        const source = nodeById.get(edge.source);
+        const target = nodeById.get(edge.target);
+        if (!source || !target) return false;
+        if (typeFilter.size === 0) return true;
+        return typeFilter.has(source.type) && typeFilter.has(target.type);
+      }),
+    [edges, nodeById, typeFilter],
+  );
+  const typeCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const node of nodes) {
+      counts.set(node.type, (counts.get(node.type) ?? 0) + 1);
+    }
+    return counts;
+  }, [nodes]);
+  const metaPretty = useMemo(() => {
+    if (!selected?.meta) return "";
+    if (typeof selected.meta === "string") return selected.meta;
+    try {
+      return JSON.stringify(selected.meta, null, 2);
+    } catch {
+      return String(selected.meta);
+    }
+  }, [selected?.meta]);
 
   const toggleType = (type: string) => {
     setTypeFilter((previous) => {
@@ -731,11 +1027,6 @@ export function AssetBubbleGraph({
           .split(", ")
           .filter(Boolean)
     : [];
-  const metaPretty = selected?.meta
-    ? typeof selected.meta === "string"
-      ? selected.meta
-      : JSON.stringify(selected.meta, null, 2)
-    : "";
 
   const stats = graph?.stats ?? {};
 
@@ -767,7 +1058,7 @@ export function AssetBubbleGraph({
           {presentTypes.map((type) => {
             const meta = nodeTypeMeta(type);
             const active = typeFilter.size === 0 || typeFilter.has(type);
-            const count = nodes.filter((node) => node.type === type).length;
+            const count = typeCounts.get(type) ?? 0;
             return (
               <button
                 key={type}
@@ -819,7 +1110,7 @@ export function AssetBubbleGraph({
             className="icon-btn"
             onClick={resetView}
             aria-label="复位视图"
-            title="复位视图"
+            title="复位视图：仅重置缩放与平移，保留手工拖拽的节点位置"
           >
             <Icon name="fit" />
           </button>
@@ -828,7 +1119,11 @@ export function AssetBubbleGraph({
             className="icon-btn"
             onClick={relayout}
             aria-label="重新布局"
-            title="重新布局"
+            title={
+              hasSavedLayout
+                ? "重新布局：丢弃已保存的手工布局并自动排列"
+                : "重新布局：自动排列全部节点"
+            }
           >
             <Icon name="refresh" />
           </button>
@@ -854,8 +1149,34 @@ export function AssetBubbleGraph({
               <strong>{String(value)}</strong> {STAT_LABELS[key] ?? key}
             </span>
           ))}
+        {hasSavedLayout && !layoutNotice ? (
+          <span
+            className="stat-chip graph-layout-saved"
+            title="已保存手工拖拽布局；刷新或重新打开后自动恢复"
+          >
+            <Icon name="pin" size={13} />
+            已保存手工布局
+          </span>
+        ) : null}
+        {layoutNotice ? (
+          <span
+            className={`stat-chip graph-layout-notice graph-layout-notice--${layoutNotice.kind}`}
+            role="status"
+            aria-live="polite"
+          >
+            <Icon
+              name={
+                layoutNotice.kind === "saved" || layoutNotice.kind === "restored"
+                  ? "check"
+                  : "info"
+              }
+              size={14}
+            />
+            {layoutNotice.text}
+          </span>
+        ) : null}
         <span className="stat-chip stat-chip--hint">
-          点击气泡查看详情 · 拖拽画布平移 · 滚轮缩放
+          点击查看详情 · 拖动气泡保存布局 · 拖拽空白平移 · 滚轮缩放
         </span>
       </div>
 
@@ -946,9 +1267,7 @@ export function AssetBubbleGraph({
                     </g>
                   );
                 })}
-                {nodes
-                  .filter(typeOk)
-                  .map((node) => {
+                {filteredNodes.map((node) => {
                     const position = positions.get(node.id);
                     if (!position) return null;
                     const meta = nodeTypeMeta(node.type);
@@ -1074,6 +1393,17 @@ export function AssetBubbleGraph({
               </button>
             </div>
             <div className="node-detail__body">
+              {selected.type === "host" && onOpenConsole ? (
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm node-console-btn"
+                  onClick={() => onOpenConsole(selected)}
+                  title={`打开控制终端并定位到 ${selected.label}`}
+                >
+                  <Icon name="terminal" size={16} />
+                  进入控制终端
+                </button>
+              ) : null}
               <div className="node-detail__facts">
                 <div>
                   <span>节点 ID</span>
@@ -1185,3 +1515,5 @@ export function AssetBubbleGraph({
     </div>
   );
 }
+
+export const AssetBubbleGraph = memo(AssetBubbleGraphImpl);

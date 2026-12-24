@@ -1,0 +1,108 @@
+/* ==========================================================================
+   Mini Cochise 0.6.3 — monochrome themes
+   mono-light : 黑白 · white paper, ink-black primary actions
+   mono-dark  : 白黑 · pure black canvas, white ink & primary actions
+   Semantic status colours stay muted so warnings/errors remain recognisable.
+   ========================================================================== */
+
+html[data-theme="mono-light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --bg-elev: #fafafa;
+  --panel: #ffffff;
+  --panel-2: #f5f5f5;
+  --panel-3: #ececec;
+  --border: rgba(17, 17, 17, 0.13);
+  --border-strong: rgba(17, 17, 17, 0.32);
+  --text: #111111;
+  --text-dim: #333333;
+  --muted: #6a6a6a;
+  --accent: #111111;
+  --accent-2: #3a3a3a;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(17, 17, 17, 0.075);
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.12);
+  --warn: #9a5b00;
+  --warn-soft: rgba(154, 91, 0, 0.12);
+  --bad: #b42318;
+  --bad-soft: rgba(180, 35, 24, 0.1);
+  --violet: #525252;
+  --sidebar-bg: #f7f7f7;
+  --graph-edge: #737373;
+  --shadow: 0 18px 48px rgba(0, 0, 0, 0.13);
+  --body-glow-1: rgba(0, 0, 0, 0.035);
+  --body-glow-2: rgba(0, 0, 0, 0.02);
+}
+
+html[data-theme="mono-dark"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --bg-elev: #060606;
+  --panel: #0b0b0b;
+  --panel-2: #141414;
+  --panel-3: #1f1f1f;
+  --border: rgba(255, 255, 255, 0.15);
+  --border-strong: rgba(255, 255, 255, 0.34);
+  --text: #fafafa;
+  --text-dim: #c8c8c8;
+  --muted: #8c8c8c;
+  --accent: #ffffff;
+  --accent-2: #d4d4d4;
+  --accent-ink: #000000;
+  --accent-soft: rgba(255, 255, 255, 0.12);
+  --ok: #86efac;
+  --ok-soft: rgba(134, 239, 172, 0.14);
+  --warn: #fde68a;
+  --warn-soft: rgba(253, 230, 138, 0.14);
+  --bad: #fca5a5;
+  --bad-soft: rgba(252, 165, 165, 0.14);
+  --violet: #d4d4d4;
+  --sidebar-bg: #050505;
+  --graph-edge: #9a9a9a;
+  --shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+  --body-glow-1: rgba(255, 255, 255, 0.045);
+  --body-glow-2: rgba(255, 255, 255, 0.025);
+}
+
+/* Light-theme contrast fixes for controls that sit on semantic fills. */
+html[data-theme="mono-light"] .btn--ok,
+html[data-theme="mono-light"] .btn--danger-solid {
+  color: #ffffff;
+}
+
+html[data-theme="mono-light"] .btn--ok:hover:not(:disabled) {
+  background: #166534;
+}
+
+html[data-theme="mono-light"] .btn--danger-solid:hover:not(:disabled) {
+  background: #991b1b;
+}
+
+html[data-theme="mono-light"] .ws-handle__badge {
+  color: #ffffff;
+}
+
+html[data-theme="mono-light"] .theme-card__swatches i {
+  border-color: rgba(17, 17, 17, 0.22);
+}
+
+/* Keep the paper theme calm: neutral selection and softer separators. */
+html[data-theme="mono-light"] ::selection {
+  background: rgba(17, 17, 17, 0.14);
+  color: #111111;
+}
+
+html[data-theme="mono-light"] .ws-drawer-scrim {
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.03) 42%,
+    rgba(0, 0, 0, 0.12) 100%
+  );
+}
+
+html[data-theme="mono-light"] .app-shell,
+html[data-theme="mono-light"] body {
+  background-color: var(--bg);
+}

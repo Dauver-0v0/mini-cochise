@@ -135,11 +135,28 @@ class PlannerTaskSpec(StrictModel):
 
 
 class ToolCall(StrictModel):
+    # Tool arguments are arbitrary JSON: leading/trailing whitespace can be
+    # meaningful (file content, shell snippets, proof values) and must survive
+    # validation unchanged.
+    model_config = ConfigDict(
+        extra="forbid",
+        validate_assignment=True,
+        str_strip_whitespace=False,
+    )
+
     tool: str = Field(min_length=1)
     args: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 class ToolResult(StrictModel):
+    # Same as ToolCall: never trim arbitrary tool output (read_file windows,
+    # MCP text, HTTP bodies) while validating the wrapper model.
+    model_config = ConfigDict(
+        extra="forbid",
+        validate_assignment=True,
+        str_strip_whitespace=False,
+    )
+
     tool: str = Field(min_length=1)
     ok: bool
     output: JsonValue = None
@@ -189,6 +206,7 @@ EventName = Literal[
     "run_end",
     "approval_required",
     "approval_decision",
+    "session_policy_updated",
     "operator_message",
     "assistant_message",
     "recon_start",
@@ -212,7 +230,9 @@ class Event(StrictModel):
     run_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
     event: EventName
-    agent: Literal["planner", "executor", "controller", "system", "team"] | None = None
+    agent: Literal[
+        "planner", "executor", "controller", "system", "team", "operator"
+    ] | None = None
     model: str | None = None
     prompt_tokens: int | None = Field(default=None, ge=0)
     completion_tokens: int | None = Field(default=None, ge=0)

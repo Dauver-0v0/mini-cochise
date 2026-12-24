@@ -380,13 +380,19 @@ def test_report_markdown_review_redaction_and_ask(tmp_path, monkeypatch):
         for heading in (
             "## 1. 目标与范围",
             "## 2. 执行摘要",
-            "## 3. 工具与命令时间线",
-            "## 4. 资产与端点",
-            "## 5. 发现与证据引用",
-            "## 6. Operator 消息",
-            "## 7. 限制与人工复核",
+            "## 3. 攻击链",
+            "## 4. 人工复现步骤",
+            "## 5. 工具与命令时间线",
+            "## 6. 资产与端点",
+            "## 7. 发现与证据引用",
+            "## 8. Operator 消息",
+            "## 9. 限制与人工复核",
         ):
             assert heading in markdown, heading
+        assert isinstance(report.get("attack_chain"), list)
+        assert isinstance(report.get("reproduction_steps"), list)
+        assert report["attack_chain"], "successful observed operations should form an attack chain"
+        assert report["reproduction_steps"]
         assert "http://127.0.0.1:18080" in markdown
         assert "#E" in markdown
         assert "确定性侦察" in markdown or "HTTP 探测" in markdown

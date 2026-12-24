@@ -51,6 +51,7 @@ class CommandRunner(Protocol):
         *,
         timeout_s: float = 120,
         cwd: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> CommandResult: ...
 
 
@@ -71,8 +72,15 @@ class SubprocessRunner:
         *,
         timeout_s: float = 120,
         cwd: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> CommandResult:
         command = [str(part) for part in args]
+        # Optional extra environment variables (for example SSHPASS forwarded
+        # to ``docker exec -e SSHPASS``) so secrets never join argv or logs.
+        process_env: dict[str, str] | None = None
+        if env:
+            process_env = dict(os.environ)
+            process_env.update({str(key): str(value) for key, value in env.items()})
         try:
             completed = subprocess.run(
                 command,
@@ -83,6 +91,7 @@ class SubprocessRunner:
                 errors="replace",
                 timeout=timeout_s,
                 check=False,
+                env=process_env,
             )
         except subprocess.TimeoutExpired as exc:
             raise CommandTimeout(

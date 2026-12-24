@@ -256,6 +256,7 @@ class Planner:
                 return PlannerResult(
                     status="llm_error",
                     error=str(exc),
+                    model=last_model,
                     attempts=attempt,
                     usage=totals,
                 )

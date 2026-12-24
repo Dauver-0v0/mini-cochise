@@ -1,42 +1,32 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import {
   Link,
   NavLink,
   Outlet,
   matchPath,
   useLocation,
-  useNavigate,
 } from "react-router-dom";
-import type { SessionRecord } from "../api";
-import { isQaSession, sessionStateLabel } from "../labels";
 import { useApp } from "../state";
-import { NewSessionModal } from "../components/NewSessionModal";
-import { SessionActionsMenu } from "../components/SessionActionsMenu";
-import {
-  Feedback,
-  Icon,
-  formatTime,
-  sessionTitle,
-  shortId,
-  sortSessions,
-} from "../components/ui";
+import { Feedback, Icon, LoadingBlock } from "../components/ui";
 
 function navClass({ isActive }: { isActive: boolean }): string {
   return `nav-item${isActive ? " is-active" : ""}`;
 }
 
+/*
+ * The shell only owns global navigation. Session switching, creation and
+ * per-session actions live in the project workspace header (and HistoryPage
+ * for cross-project browsing), so the sidebar stays a stable, sparse index.
+ */
 export function AppShell() {
   const {
     settings,
     apiOnline,
     workspace,
-    setWorkspace,
-    rememberContext,
     lastProjectId,
     lastSessionId,
   } = useApp();
   const location = useLocation();
-  const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(
     () =>
@@ -46,9 +36,6 @@ export function AppShell() {
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
   const wasMobileOpenRef = useRef(false);
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
-  const [showArchived, setShowArchived] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
 
   const routeSessionId =
     matchPath("/projects/:id/sessions/:sessionId", location.pathname)?.params
@@ -65,20 +52,14 @@ export function AppShell() {
   const reportLink = activeSessionId
     ? `/sessions/${activeSessionId}/report`
     : "/history?tab=sessions";
-  const sessions = project ? workspace.sessions : [];
   const onProjectRoute = location.pathname.startsWith("/projects/");
-  const onHistoryRoute = location.pathname.startsWith("/history");
-
-  const workspaceRef = useRef(workspace);
-  workspaceRef.current = workspace;
+  const onSessionRoute = /^\/sessions\/[^/]+\/?$/.test(location.pathname);
+  const onWorkspaceRoute = onProjectRoute || onSessionRoute;
+  const onReportRoute = location.pathname.endsWith("/report");
 
   useEffect(() => {
     setMobileOpen(false);
   }, [location.pathname, location.search]);
-
-  useEffect(() => {
-    if (onHistoryRoute) setHistoryOpen(true);
-  }, [onHistoryRoute]);
 
   useEffect(() => {
     if (!mobileOpen) return;
@@ -117,159 +98,18 @@ export function AppShell() {
     }
   }, [mobileOpen, isMobile]);
 
-  const openSession = useCallback(
-    (target: SessionRecord) => {
-      const current = workspaceRef.current;
-      const pid = target.project_id ?? current.projectId ?? current.project?.id ?? null;
-      setWorkspace({
-        ...current,
-        projectId: pid ?? current.projectId,
-        sessions: [target, ...current.sessions.filter((item) => item.id !== target.id)],
-        activeSessionId: target.id,
-      });
-      if (pid) {
-        rememberContext(pid, target.id);
-        navigate(`/projects/${pid}/sessions/${target.id}`);
-      } else {
-        navigate(`/sessions/${target.id}`);
-      }
-    },
-    [navigate, rememberContext, setWorkspace],
-  );
-
-  const handleSessionCreated = useCallback(
-    (created: SessionRecord) => {
-      setNewSessionOpen(false);
-      openSession(created);
-    },
-    [openSession],
-  );
-
-  const handleSessionForked = useCallback(
-    (created: SessionRecord) => {
-      openSession(created);
-    },
-    [openSession],
-  );
-
-  /* 0.6.2: drop a deleted session from the sidebar and leave its route. */
-  const handleSessionDeleted = useCallback(
-    (sessionId: string) => {
-      const current = workspaceRef.current;
-      const nextSessions = current.sessions.filter((item) => item.id !== sessionId);
-      const projectId =
-        current.projectId ?? current.project?.id ?? lastProjectId ?? null;
-      const encoded = encodeURIComponent(sessionId);
-      const onDeletedRoute =
-        location.pathname.includes(`/sessions/${sessionId}`) ||
-        location.pathname.includes(`/sessions/${encoded}`);
-      setWorkspace({
-        ...current,
-        sessions: nextSessions,
-        activeSessionId:
-          current.activeSessionId === sessionId
-            ? null
-            : current.activeSessionId,
-      });
-      if (current.activeSessionId === sessionId) {
-        rememberContext(projectId, null);
-      }
-      if (onDeletedRoute) {
-        if (projectId) {
-          rememberContext(projectId, null);
-          navigate(`/projects/${projectId}`, { replace: true });
-        } else {
-          rememberContext(null, null);
-          navigate("/", { replace: true });
-        }
-      }
-    },
-    [
-      lastProjectId,
-      location.pathname,
-      navigate,
-      rememberContext,
-      setWorkspace,
-    ],
-  );
-
-  const handleSessionUpdated = useCallback(
-    (next: SessionRecord) => {
-      const current = workspaceRef.current;
-      setWorkspace({
-        ...current,
-        sessions: current.sessions.map((item) =>
-          item.id === next.id ? { ...item, ...next } : item,
-        ),
-      });
-    },
-    [setWorkspace],
-  );
-
-  const sortedSessions = useMemo(() => sortSessions(sessions), [sessions]);
-  const activeSessions = useMemo(
-    () => sortedSessions.filter((session) => !session.archived),
-    [sortedSessions],
-  );
-  const archivedSessions = useMemo(
-    () => sortedSessions.filter((session) => session.archived),
-    [sortedSessions],
-  );
-
-  const renderSessionItem = (session: SessionRecord) => {
-    const active =
-      session.id === activeSessionId ||
-      (location.pathname.includes("/sessions/") &&
-        location.pathname.includes(session.id));
-    const title = sessionTitle(session);
-    return (
-      <li
-        key={session.id}
-        className={`session-row${session.archived ? " is-archived" : ""}`}
-      >
-        <Link
-          to={`/projects/${project?.id ?? session.project_id}/sessions/${session.id}`}
-          className={`session-link${active ? " is-active" : ""}`}
-          aria-current={active ? "page" : undefined}
-          title={`${title} · 会话 ${session.id}`}
-        >
-          <span
-            className={`status-dot status-dot--${session.status}`}
-            aria-hidden="true"
-          />
-          <span className="session-link__body">
-            <span className="session-link__title">
-              {session.pinned ? (
-                <Icon name="pin" size={13} className="session-link__pin" />
-              ) : null}
-              {title}
-            </span>
-            <span className="session-link__meta">
-              {sessionStateLabel(session)} ·{" "}
-              {isQaSession(session)
-                ? "只读"
-                : session.mode === "live"
-                  ? "实时"
-                  : "模拟"}{" "}
-              ·{" "}
-              {shortId(session.id, 6)} · {formatTime(session.created_at)}
-              {session.archived ? " · 已归档" : ""}
-            </span>
-          </span>
-        </Link>
-        <SessionActionsMenu
-          session={session}
-          onUpdated={handleSessionUpdated}
-          onForked={handleSessionForked}
-          onDeleted={handleSessionDeleted}
-          triggerClassName="session-row__menu"
-        />
-      </li>
-    );
-  };
-
   const apiLabel =
     apiOnline === null ? "连接中…" : apiOnline ? "服务在线" : "服务离线";
+  const themeLabel =
+    settings?.theme === "amber"
+      ? "琥珀"
+      : settings?.theme === "mint"
+        ? "薄荷"
+        : settings?.theme === "mono-light"
+          ? "黑白"
+          : settings?.theme === "mono-dark"
+            ? "白黑"
+            : "黑曜";
 
   return (
     <div className="app-shell">
@@ -330,7 +170,7 @@ export function AppShell() {
             </span>
             <span className="brand__text">
               <strong>MINI COCHISE</strong>
-              <small>Agent Console · 0.6.2</small>
+              <small>Agent Console</small>
             </span>
           </Link>
         </div>
@@ -341,14 +181,10 @@ export function AppShell() {
             <Icon name="home" />
             <span>主页</span>
           </NavLink>
-          <NavLink
+          <Link
             to={projectLink}
-            end={false}
-            className={({ isActive }) =>
-              `nav-item${
-                isActive || (onProjectRoute && projectLink !== "/") ? " is-active" : ""
-              }`
-            }
+            className={`nav-item${onWorkspaceRoute ? " is-active" : ""}`}
+            aria-current={onWorkspaceRoute ? "page" : undefined}
           >
             <Icon name="folder" />
             <span>项目</span>
@@ -357,136 +193,25 @@ export function AppShell() {
                 {project.name}
               </span>
             ) : null}
-          </NavLink>
-          <NavLink
+          </Link>
+          <Link
             to={reportLink}
-            end={false}
-            className={({ isActive }) =>
-              `nav-item${
-                isActive || location.pathname.endsWith("/report") ? " is-active" : ""
-              }`
-            }
+            className={`nav-item${onReportRoute ? " is-active" : ""}`}
+            aria-current={onReportRoute ? "page" : undefined}
           >
             <Icon name="report" />
             <span>报告</span>
-          </NavLink>
-
-          <p className="nav-section__label">
-            当前项目
-            {project ? <span className="nav-section__meta">{project.name}</span> : null}
-          </p>
-          {project ? (
-            <div className="sidebar__project">
-              <button
-                type="button"
-                className="btn btn--primary btn--sm sidebar__new"
-                onClick={() => setNewSessionOpen(true)}
-              >
-                <Icon name="plus" size={18} />
-                新建会话
-              </button>
-              <div className="sidebar__sessions" aria-label="当前项目会话列表">
-                {sessions.length === 0 ? (
-                  <p className="sidebar__empty">还没有会话，点击上方按钮开始第一次检测。</p>
-                ) : (
-                  <>
-                    {activeSessions.length > 0 ? (
-                      <ul className="session-list">
-                        {activeSessions.map(renderSessionItem)}
-                      </ul>
-                    ) : (
-                      <p className="sidebar__empty">
-                        全部会话已归档，点击下方「显示归档」查看。
-                      </p>
-                    )}
-                    {archivedSessions.length > 0 ? (
-                      <>
-                        <button
-                          type="button"
-                          className="session-archive-toggle"
-                          aria-expanded={showArchived}
-                          onClick={() => setShowArchived((open) => !open)}
-                        >
-                          <Icon
-                            name="archive"
-                            size={15}
-                            className={showArchived ? "is-open" : undefined}
-                          />
-                          {showArchived ? "隐藏归档" : "显示归档"} (
-                          {archivedSessions.length})
-                        </button>
-                        {showArchived ? (
-                          <ul className="session-list session-list--archived">
-                            {archivedSessions.map(renderSessionItem)}
-                          </ul>
-                        ) : null}
-                      </>
-                    ) : null}
-                  </>
-                )}
-              </div>
-            </div>
-          ) : (
-            <p className="sidebar__empty sidebar__empty--block">
-              在主页选择或新建一个项目后，这里会列出项目会话。
-            </p>
-          )}
+          </Link>
 
           <p className="nav-section__label">数据</p>
           <NavLink to="/assets" className={navClass}>
             <Icon name="graph" />
             <span>资产台账</span>
           </NavLink>
-          <div className="nav-group">
-            <button
-              type="button"
-              className={`nav-item nav-group__toggle${onHistoryRoute ? " is-active" : ""}`}
-              aria-expanded={historyOpen}
-              aria-controls="nav-history-children"
-              onClick={() => {
-                if (!historyOpen) {
-                  setHistoryOpen(true);
-                  navigate("/history");
-                } else {
-                  setHistoryOpen(false);
-                }
-              }}
-            >
-              <Icon name="history" />
-              <span>历史记录</span>
-              <Icon
-                name="chevron"
-                size={16}
-                className={`nav-group__chevron${historyOpen ? " is-open" : ""}`}
-              />
-            </button>
-            <div
-              id="nav-history-children"
-              className={`nav-group__children${historyOpen ? " is-open" : ""}`}
-            >
-              <NavLink to="/history" end className="nav-item nav-item--child">
-                <span>会话历史</span>
-              </NavLink>
-              <NavLink
-                to="/history?tab=records"
-                className="nav-item nav-item--child"
-              >
-                <span>运行档案</span>
-              </NavLink>
-              <NavLink
-                to="/history?tab=failures"
-                className="nav-item nav-item--child"
-              >
-                <span>失败记录</span>
-              </NavLink>
-              <NavLink
-                to="/history?tab=knowledge"
-                className="nav-item nav-item--child"
-              >
-                <span>知识仓库</span>
-              </NavLink>
-            </div>
-          </div>
+          <NavLink to="/history" className={navClass}>
+            <Icon name="history" />
+            <span>历史记录</span>
+          </NavLink>
 
           <p className="nav-section__label">系统</p>
           <NavLink to="/tools" className={navClass}>
@@ -509,9 +234,13 @@ export function AppShell() {
             <span className="api-status__dot" aria-hidden="true" />
             <span>{apiLabel}</span>
           </div>
-          <span className="sidebar__theme">
-            主题 {settings?.theme === "amber" ? "琥珀" : settings?.theme === "mint" ? "薄荷" : "黑曜"}
-          </span>
+          <Link
+            className="sidebar__theme"
+            to="/settings"
+            title="前往设置更换主题"
+          >
+            主题 {themeLabel}
+          </Link>
         </div>
       </aside>
 
@@ -523,15 +252,16 @@ export function AppShell() {
             </Feedback>
           </div>
         ) : null}
-        <Outlet />
+        <Suspense
+          fallback={
+            <div className="page">
+              <LoadingBlock label="正在加载页面…" />
+            </div>
+          }
+        >
+          <Outlet />
+        </Suspense>
       </main>
-
-      <NewSessionModal
-        open={newSessionOpen}
-        project={project}
-        onClose={() => setNewSessionOpen(false)}
-        onCreated={handleSessionCreated}
-      />
     </div>
   );
 }

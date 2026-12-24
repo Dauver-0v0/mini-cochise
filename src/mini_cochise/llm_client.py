@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -40,7 +41,9 @@ def _sanitize_no_proxy() -> None:
             for part in raw.split(",")
             if part.strip() and "[" not in part and "]" not in part
         ]
-        os.environ[name] = ",".join(parts)
+        cleaned = ",".join(parts)
+        if cleaned != raw:
+            os.environ[name] = cleaned
 
 
 class LLMError(RuntimeError):
@@ -192,14 +195,23 @@ def _extract_text(raw: Any) -> str:
     return "" if content is None else str(content)
 
 
+def _token_count(value: Any) -> int:
+    """Coerce provider-reported token counts defensively (non-negative ints)."""
+
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _extract_usage(raw: Any) -> LLMUsage:
     usage = _field(raw, "usage") or {}
-    prompt_tokens = int(_field(usage, "prompt_tokens", 0) or 0)
-    completion_tokens = int(_field(usage, "completion_tokens", 0) or 0)
-    total_tokens = int(
+    prompt_tokens = _token_count(_field(usage, "prompt_tokens", 0))
+    completion_tokens = _token_count(_field(usage, "completion_tokens", 0))
+    reported_total = _token_count(
         _field(usage, "total_tokens", prompt_tokens + completion_tokens)
-        or (prompt_tokens + completion_tokens)
     )
+    total_tokens = reported_total or (prompt_tokens + completion_tokens)
     hidden = _field(raw, "_hidden_params") or {}
     cost_value = _field(hidden, "response_cost")
     if cost_value is None:
@@ -212,6 +224,8 @@ def _extract_usage(raw: Any) -> LLMUsage:
     try:
         cost = max(0.0, float(cost_value or 0.0))
     except (TypeError, ValueError):
+        cost = 0.0
+    if not math.isfinite(cost):
         cost = 0.0
     return LLMUsage(
         prompt_tokens=prompt_tokens,
@@ -435,7 +449,12 @@ class LLMClient:
                 cost=response.usage.cost,
                 duration_ms=response.usage.duration_ms,
             )
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.log_path.open("a", encoding="utf-8") as handle:
-                handle.write(record.model_dump_json() + "\n")
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(record.model_dump_json() + "\n")
+            except OSError:
+                # Usage/log persistence is diagnostic; a broken log path must
+                # not turn an already completed model call into a run failure.
+                pass
         return response

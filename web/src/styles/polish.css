@@ -1,0 +1,399 @@
+/* polish.css — 0.6.3 全局壳层与跨页面清理
+ *
+ * Scoped to the shell and the pages owned by this pass (home / history /
+ * assets / report / settings). Colours come from the existing theme tokens,
+ * so obsidian / amber / mint stay in sync automatically.
+ */
+
+/* --------------------------------------------------------------------------
+   Shell
+   -------------------------------------------------------------------------- */
+
+:root {
+  /* Was 312px; the sidebar is now a sparse global index (no session list). */
+  --sidebar-w: 264px;
+}
+
+.sidebar {
+  background: linear-gradient(180deg, var(--sidebar-bg), var(--bg) 92%);
+}
+
+.sidebar__brand {
+  padding: 1rem 1rem 0.85rem;
+}
+
+.sidebar__nav {
+  gap: 0.15rem;
+  padding: 0.65rem 0.7rem 1rem;
+}
+
+.sidebar .nav-section__label {
+  margin: 1rem 0.7rem 0.3rem;
+  font-size: 0.74rem;
+  letter-spacing: 0.1em;
+}
+
+.sidebar__nav > .nav-section__label:first-child {
+  margin-top: 0.15rem;
+}
+
+.sidebar .nav-item {
+  min-height: 46px;
+  gap: 0.65rem;
+  padding: 0.45rem 0.75rem;
+  border-radius: 10px;
+  font-size: 0.98rem;
+}
+
+.sidebar .nav-item.is-active {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.sidebar .nav-item__hint {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.sidebar__footer {
+  padding: 0.75rem 1rem;
+  font-size: 0.84rem;
+}
+
+.sidebar__theme {
+  padding: 0.2rem 0.35rem;
+  margin-right: -0.35rem;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-decoration: none;
+  transition: color 0.15s;
+}
+
+.sidebar__theme:hover {
+  color: var(--accent);
+}
+
+/* --------------------------------------------------------------------------
+   Shared page header for the pages cleaned in this pass
+   -------------------------------------------------------------------------- */
+
+.home-page,
+.history-page,
+.assets-page,
+.report-page,
+.settings-page {
+  max-width: 1560px;
+}
+
+.home-page .page-head,
+.history-page .page-head,
+.assets-page .page-head,
+.report-page .page-head,
+.settings-page .page-head {
+  align-items: center;
+  margin-bottom: 1.25rem;
+}
+
+.home-page .page-head h1,
+.history-page .page-head h1,
+.assets-page .page-head h1,
+.report-page .page-head h1,
+.settings-page .page-head h1 {
+  font-size: clamp(1.65rem, 1.1vw + 1.15rem, 2.05rem);
+  letter-spacing: -0.015em;
+}
+
+.home-page .page-sub,
+.history-page .page-sub,
+.assets-page .page-sub,
+.report-page .page-sub,
+.settings-page .page-sub {
+  margin-top: 0.3rem;
+  font-size: 0.95rem;
+  line-height: 1.55;
+}
+
+/* --------------------------------------------------------------------------
+   Home / projects
+   -------------------------------------------------------------------------- */
+
+.home-page .project-list {
+  gap: 0.75rem;
+}
+
+.home-page .project-card {
+  gap: 0.7rem;
+  padding: 1.1rem 1.2rem;
+  transition:
+    border-color 0.15s,
+    background 0.15s;
+}
+
+/* The per-card gradient bar is decorative; a quiet border reads cleaner. */
+.home-page .project-card::before {
+  content: none;
+  display: none;
+}
+
+.home-page .project-card:hover {
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--panel) 84%, var(--panel-2));
+  box-shadow: none;
+}
+
+.home-page .project-card__head h3 {
+  font-size: 1.2rem;
+}
+
+.home-page .project-card__stats {
+  flex-wrap: wrap;
+  row-gap: 0.25rem;
+}
+
+.home-page .project-card__actions {
+  align-items: center;
+  gap: 0.5rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--border);
+}
+
+.home-page .project-card__actions .btn--danger {
+  margin-left: auto;
+}
+
+.home-page .create-card {
+  gap: 0.8rem;
+  padding: 1.25rem 1.35rem;
+}
+
+.home-page .create-card h2 {
+  font-size: 1.3rem;
+}
+
+.home-page .card__sub {
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.home-page .create-card > h2 + .card__sub {
+  margin-top: -0.35rem;
+}
+
+/* --------------------------------------------------------------------------
+   History
+   -------------------------------------------------------------------------- */
+
+.history-page .tabs {
+  gap: 0.15rem;
+  margin: 0.85rem 0 1.1rem;
+  padding-bottom: 0;
+}
+
+.history-page .tab {
+  min-height: 44px;
+  padding: 0.45rem 0.9rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 8px 8px 0 0;
+  font-size: 0.95rem;
+}
+
+.history-page .tab:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.history-page .tab.is-active {
+  border-bottom-color: var(--accent);
+  background: transparent;
+  color: var(--accent);
+}
+
+.history-page .history-panel {
+  gap: 1rem;
+}
+
+.history-page .section-head {
+  margin-bottom: 0;
+}
+
+.result-count {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-page .history-card {
+  transition:
+    border-color 0.15s,
+    background 0.15s;
+}
+
+.history-page .history-card:hover {
+  background: color-mix(in srgb, var(--panel) 86%, var(--panel-2));
+}
+
+.history-page .subhead {
+  margin-top: 0.25rem;
+}
+
+.history-page .edge-list {
+  margin-top: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Assets
+   -------------------------------------------------------------------------- */
+
+.assets-page .asset-list {
+  gap: 0.6rem;
+}
+
+.assets-page .asset-item.is-active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.assets-page .asset-detail__time {
+  line-height: 1.55;
+}
+
+.assets-page .asset-graph-section > .section-head .muted {
+  font-size: 0.84rem;
+}
+
+/* --------------------------------------------------------------------------
+   Report
+   -------------------------------------------------------------------------- */
+
+.report-page .breadcrumbs {
+  margin-bottom: 0.75rem;
+}
+
+.report-page .report-head {
+  margin-bottom: 1rem;
+}
+
+.report-page .report-summary,
+.report-page .report-body {
+  gap: 0.85rem;
+}
+
+/* The cards are flex columns, so the heading margin is redundant whitespace. */
+.report-page .report-summary > .section-head,
+.report-page .report-body > .section-head {
+  margin-bottom: 0;
+}
+
+/* Seven stats read as a tidy 4 + 3 grid instead of an uneven auto-fit row. */
+.report-page .stat-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.report-page .stat-card {
+  padding: 0.7rem 0.85rem;
+}
+
+.report-page .stat-card strong {
+  font-size: 1.3rem;
+  overflow-wrap: anywhere;
+}
+
+.report-page .review-card,
+.report-page .ask-card {
+  gap: 0.65rem;
+}
+
+.report-page .review-card > h2 + .card__sub,
+.report-page .ask-card > h2 + .card__sub {
+  margin-top: -0.35rem;
+}
+
+/* --------------------------------------------------------------------------
+   Settings
+   -------------------------------------------------------------------------- */
+
+.settings-page .settings-info {
+  gap: 0.65rem;
+  padding: 1rem 1.25rem;
+}
+
+.settings-page .settings-info h2 {
+  margin-bottom: 0.1rem;
+  font-size: 1.15rem;
+}
+
+.settings-page .settings-section {
+  gap: 1rem;
+  padding: 1.25rem 1.35rem;
+}
+
+.settings-page .settings-section .card__sub {
+  max-width: 78ch;
+  line-height: 1.55;
+}
+
+/* These blocks are flex children of .settings-section; the old margins
+   stacked on top of the flex gap and made the data-directory card uneven. */
+.settings-page .settings-section > .storage-state-grid,
+.settings-page .settings-section > .storage-advanced,
+.settings-page .settings-section > .storage-structure {
+  margin: 0;
+}
+
+.settings-page .storage-migration {
+  margin-top: 0;
+}
+
+.settings-page .storage-state {
+  gap: 0.35rem;
+  padding: 0.75rem 0.9rem;
+}
+
+.settings-page .role-card__head p {
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+/* --------------------------------------------------------------------------
+   Responsive
+   -------------------------------------------------------------------------- */
+
+@media (max-width: 1080px) {
+  .sidebar {
+    width: min(304px, 86vw);
+  }
+}
+
+/* With the side panel still visible, four stat columns would be too tight. */
+@media (min-width: 1321px) and (max-width: 1400px) {
+  .report-page .stat-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .home-page .project-card__actions .btn--danger {
+    margin-left: 0;
+  }
+
+  .report-page .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .settings-page .settings-section {
+    padding: 1.05rem 1rem;
+  }
+
+  .settings-page .input-with-action {
+    flex-wrap: wrap;
+  }
+
+  .settings-page .input-with-action input {
+    flex: 1 1 100%;
+  }
+
+  .settings-page .input-with-action .btn {
+    flex: 1 1 auto;
+  }
+}

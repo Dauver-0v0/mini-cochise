@@ -1,0 +1,40 @@
+{
+  "id": "proj-98bad29a89",
+  "name": "P01 自动侦察登录入口（live 实测）",
+  "description": "期末展示：正式任务 P01，真实 DeepSeek live；预算 60,000 tokens / 0.5 成本单位。",
+  "target_url": "",
+  "scope": [],
+  "instructions": "",
+  "roe": {
+    "require_confirmation": false,
+    "confirm_tools": [
+      "run_shell"
+    ],
+    "notes": ""
+  },
+  "budget_tokens": 60000,
+  "budget_cost": 0.5,
+  "created_at": "2026-12-22T14:51:38.072368+00:00",
+  "updated_at": "2026-12-22T14:51:51.879500+00:00",
+  "session_count": 1,
+  "last_session_id": "sess-20261222-145138-768b34",
+  "memory_count": 1,
+  "usage": {
+    "total_tokens": 6535,
+    "total_cost": 0.0013864,
+    "session_count": 1,
+    "running_sessions": 0
+  },
+  "memory": [
+    {
+      "id": "mem-ae2f696bff",
+      "text": "[P01] 已完成（verifier_accepted）：verifier accepted a candidate proof；发现：HTTP 探测 http://192.168.132.11:8080/ 得到响应（证据 #E6）；submit_proof accepted：report fields match（证据 #E10）；Verifier accepted: report fields match（证据 #E14）",
+      "tags": [
+        "session_summary",
+        "P01"
+      ],
+      "source_session_id": "sess-20261222-145138-768b34",
+      "created_at": "2026-12-22T14:51:51.879500+00:00"
+    }
+  ]
+}

@@ -28,9 +28,14 @@
 
 - `allowed_tools` 是任务允许工具、已启用外部工具以及 `finish_task` 的非空子集；不要包含 `submit_proof`，除非任务明确允许；
 - 已启用外部工具只能从上下文的 `external_tools` 中选择，必须按其 `args_schema` 传参；
+- 若 `external_tools` 提供 `search_github_plugins` / `request_plugin_install`，仅当现有工具能力不足时规划插件发现或对真实候选提交待批准请求；批准前它们不会改变当前会话工具，不要假设新插件已经可用；
 - `max_executor_steps` 是 1–100 的整数，且不应超过剩余预算；
 - 先利用已有 recon/历史事实，不要重复已完成的探测；若已有失败尝试，不要在没有新参数或新假设时重复同一动作；
+- 遇到 HTML 登录/表单时，优先规划 `http_request(auto_form:true, cookie_jar:"<固定名>")` 并复用同一 cookie_jar，不手工拼 CSRF 或 submit 字段；若上一步已拿到 token，立即用同一 pivot_id 收尾，不要重新 `pivot_open` 或杀掉进程；
 - 优先选择能收集新证据的只读探测（HTTP 请求、目录/端点枚举、受 scope 约束的 shell 命令）；
+- 网络横移（B 类）：若上下文 `external_tools` 出现 `pivot_open` / `pivot_close` / `pivot_status` 且任务 `allowed_tools` 允许，可规划用授权 SSH 账号对 **scope 内** 的 `host:port` 调用 `pivot_open`（参数 host/username/password/port/socks_port），经会话 egress-proxy 建立仅绑定容器回环的 SSH SOCKS5 隧道；成功后可用 `http_request` 携带 `pivot_id`，或在 `run_shell` 中执行 `curl --socks5-hostname 127.0.0.1:<socks_port> http://<scope内目标>/...`，或 `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy proxychains4 -f <proxychains_config> nmap -sT -Pn -n -p <端口> <scope内目标>` 探测内网（用 proxychains 时必须先 unset 容器 HTTP(S)_PROXY 环境变量，否则被测工具会先走 egress-proxy；目标主机名由跳板机解析）；只对 scope 内目标发起请求；
+- `pivot_open` 需要明确的账号口令参数时从任务 `credentials` 或操作者指令中取用，不要在计划文本、goal 或 success_criteria 里复述密码；跨轮复用隧道时应引用既有 `pivot_id`，不要重复打开；证据足够时规划 `pivot_close` 收尾（省略 pivot_id 仅当只有一个隧道）；
 - 当证据已经足够回答任务描述、或剩余预算不足以完成新探测时，规划收尾步骤：
   `allowed_tools` 只包含 `finish_task`，`max_executor_steps` 为 1，`goal` 说明“汇总发现并结束检测”；
+- 若 KB/operator_messages 已证明取得目标数据且存在活动 `pivot_id`，同一份 TaskSpec 的 `allowed_tools` 必须同时包含 `pivot_close` 与 `finish_task`，`max_executor_steps` 足以完成清理与收尾；先调 `pivot_close(pivot_id)` 再调 `finish_task`，不要手工终止进程；
 - 不要编造 KB 中没有的事实。

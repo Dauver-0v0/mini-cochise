@@ -10,8 +10,14 @@ RUN apk add --no-cache \
     iproute2 \
     jq \
     nmap \
+    nodejs \
+    npm \
+    openssh-client-default \
+    proxychains-ng \
     py3-pip \
     python3 \
+    socat \
+    sshpass \
     && pip install --no-cache-dir --break-system-packages sqlmap
 
 WORKDIR /workspace

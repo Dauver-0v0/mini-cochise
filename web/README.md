@@ -1,8 +1,11 @@
-# Mini Cochise Web（0.6.2）
+# Mini Cochise Web（0.6.3）
 
 [前端使用说明](USAGE.md)
 
 独立 React 19 + TypeScript + Vite 前端，连接 FastAPI 后端（同源 `/api`）。
+0.6.3：MCP 服务器支持 stdio/HTTP 表单、runtime 切换、`mcpServers` JSON 导入与模板、
+测试连接、连接状态与 stderr 日志、工具 `enabled/risk/approval` 策略编辑与 schema 折叠；
+审批卡展示 MCP 服务器/工具/风险/策略/传输元数据。接口字段以 `docs/0.6.3-api-contract.md` 为准。
 0.6.2 以「项目 → 会话工作区（资产气泡图 + Agent 对话）→ 报告/人工复核」组织界面，左侧全局侧栏在所有页面常驻，移动端侧栏关闭时 `inert` 不可聚焦。所有页面调用真实接口，不在前端硬编码假结果。0.6.2 新增：项目级数据目录与旧数据迁移（`layout` / `migration` / 扫描 / 复制迁移二次确认与结果明细）、会话删除与项目数据删除 API 参数、项目累计预算（Token / 费用上限与用量展示）、新建会话勾选技能与插件 / MCP 附加工具、MCP 服务器真实管理（stdio 添加 / 编辑 / 探测 / 启停 / 删除）、技能管理（内置 / 自定义、启停 / 编辑 / 删除、指令可展开）、GitHub 插件接入任务持久化恢复（加载恢复最近 jobs 并轮询）、各工具 / 服务器 / 技能独立 busy 状态、会话头部技能名称徽标。0.6.1 已有：会话级权限模式（仅问答 / 沙箱 / 完全权限）与只读问答会话、工具与扩展四 tab 及真实 Agent 可用工具、数据目录运行值/待生效值双状态与切换确认、角色与界面术语中文化（`labels.ts`）、首页新项目审批默认值（`settings.approval_default`）、无目标项目默认模式（`settings.default_mode`）、run_end 后延迟刷新。
 
 ## 运行

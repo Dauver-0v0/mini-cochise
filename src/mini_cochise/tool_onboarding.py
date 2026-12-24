@@ -28,6 +28,9 @@ ToolStatus = Literal[
     "metadata_only", "building", "ready", "needs_adapter", "failed"
 ]
 JobStatus = Literal["queued", "running", "completed", "failed"]
+InstallRequestStatus = Literal["pending", "installing", "rejected", "failed"]
+InstallRequestSource = Literal["user", "agent"]
+Compatibility = Literal["likely", "needs_adapter", "unknown"]
 AdapterType = Literal[
     "dockerfile",
     "go_cli",
@@ -38,6 +41,18 @@ AdapterType = Literal[
     "unknown",
 ]
 STAGES = ("fetching", "cloning", "detecting", "building", "healthcheck", "ready", "failed")
+GITHUB_SEARCH_URL = "https://api.github.com/search/repositories"
+RECENT_PLUGIN_SEARCH_TTL_S = 30 * 60.0
+MAX_RECENT_PLUGIN_CANDIDATES = 200
+MAX_PLUGIN_KEYWORDS = 12
+
+
+class GitHubDiscoveryError(RuntimeError):
+    """A real upstream GitHub failure with an HTTP status for the API layer."""
+
+    def __init__(self, message: str, *, status_code: int = 502) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 _OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
@@ -88,6 +103,52 @@ class OnboardingJob(StrictModel):
     tool_id: str | None = None
     started_at: str | None = None
     finished_at: str | None = None
+
+
+class GitHubCandidate(StrictModel):
+    id: str
+    name: str
+    full_name: str
+    repo_url: str
+    description: str
+    stars: int = Field(ge=0)
+    forks: int = Field(ge=0)
+    language: str
+    license: str
+    default_branch: str
+    updated_at: str
+    pushed_at: str
+    topics: list[str] = Field(default_factory=list)
+    archived: bool = False
+    adapter_hint: str
+    compatibility: Compatibility
+    compatibility_label: str
+    match_reason: str
+    already_installed: bool = False
+    existing_tool_id: str | None = None
+
+
+class GitHubDiscoveryResponse(StrictModel):
+    query: str
+    search_query: str
+    keywords: list[str]
+    total_count: int = Field(ge=0)
+    candidates: list[GitHubCandidate]
+
+
+class PluginInstallRequest(StrictModel):
+    id: str
+    repo_url: str
+    full_name: str
+    query: str = ""
+    reason: str = ""
+    source: InstallRequestSource = "user"
+    session_id: str | None = None
+    status: InstallRequestStatus = "pending"
+    job_id: str | None = None
+    created_at: str
+    decided_at: str | None = None
+    error: str = ""
 
 
 def parse_github_url(repo_url: str) -> tuple[str, str, str]:
@@ -595,6 +656,438 @@ def _tail(text: str, limit: int = 1600) -> str:
     return clean[-limit:] if len(clean) > limit else clean
 
 
+# Natural-language plugin requests are mapped to English search concepts with
+# deterministic rules. No external LLM call is required for discovery.
+_KEYWORD_RULES: list[tuple[str, tuple[str, ...]]] = [
+    (
+        r"(?<![a-z0-9])smb(?:client|map|shell)?(?![a-z0-9])|samba|(?<![a-z0-9])cifs(?![a-z0-9])",
+        ("smb",),
+    ),
+    (
+        r"(?<![a-z0-9])enumerat(?:e|es|ed|ing|ion|ions|or|ors)?(?![a-z0-9])|(?<![a-z0-9])enum(?![a-z0-9])|(?<![a-z0-9])recon(?:naissance)?(?![a-z0-9])|枚举|信息收集|资产发现|侦察",
+        ("enumeration",),
+    ),
+    (
+        r"lateral[\s_-]*movement|lateral[\s_-]*mov(?:e|ing)?|(?<![a-z0-9])lateral(?![a-z0-9])|pivot(?:ing)?|内网横向(?:移动|渗透|攻击|漫游|探测)?|横向(?:移动|渗透|攻击|漫游|探测)?",
+        ("lateral movement",),
+    ),
+    (
+        r"(?<![a-z0-9])tunnel(?:ing|ings|ling|led|ed|s|er|ers)?(?![a-z0-9])|内网穿透|隧道|端口复用|流量转发|反向隧道",
+        ("tunneling",),
+    ),
+    (
+        r"port[\s_-]*forward(?:ing|er|ers|ed)?|端口转发(?:器)?|端口映射|转发端口|端口代理",
+        ("port forwarding",),
+    ),
+    (
+        r"(?<![a-z0-9])fuzz(?:er|ers|ing|es|ed|y)?(?![a-z0-9])|模糊测试|fuzz测试",
+        ("fuzzing",),
+    ),
+    (
+        r"目录爆破|路径爆破|目录扫描|路径扫描|目录枚举|路径枚举|目录发现|敏感目录|dir[\s_-]*search|dirsearch|dir[\s_-]*brute(?:force|forcing)?|directory[\s_-]*brute(?:force|forcing)?",
+        ("fuzzing", "wordlist"),
+    ),
+    (
+        r"word[\s_-]*lists?|wordlists?|(?:密码|口令|用户|目录|路径|路径名)?字典|词表|字典文件",
+        ("wordlist",),
+    ),
+    (
+        r"privilege[\s_-]*escalat(?:e|es|ed|ion|ing)|privesc|elevation[\s_-]*of[\s_-]*privilege|提权(?:工具)?|权限提升|权限升级|本地提权|域提权",
+        ("privilege escalation",),
+    ),
+    (
+        r"web[\s_-]*(?:vuln(?:ability)?[\s_-]*)?scan(?:ner|ning|s)?|website[\s_-]*scan(?:ner|ning)?|vuln(?:erability)?[\s_-]*scan(?:ner|ning|s)?|(?<![a-z0-9])webscan(?:ner)?(?![a-z0-9])|web\s*漏洞扫描(?:器)?|web\s*扫描(?:器)?|网页扫描|网站扫描|漏洞扫描(?:器)?|漏洞探测|漏洞检测",
+        ("web scan",),
+    ),
+    (
+        r"port[\s_-]*scan(?:ner|ning)?|端口扫描(?:器)?",
+        ("port scan",),
+    ),
+    (
+        r"prox(?:y|ies)|代理(?:池|工具)?|反向代理",
+        ("proxy",),
+    ),
+    (
+        r"password[\s_-]*(?:brute|spray)|bruteforce|brute[\s_-]*forc(?:e|ing)|密码爆破|口令爆破|密码喷洒|口令喷洒|暴力破解|弱口令",
+        ("brute force",),
+    ),
+    (
+        r"command[\s_-]*(?:and|&)[\s_-]*control|(?<![a-z0-9])c2(?![a-z0-9])|远控|命令控制|后渗透|cobalt[\s_-]*strike",
+        ("command and control",),
+    ),
+    (
+        r"active[\s_-]*directory|活动目录|域渗透|域控|域内渗透",
+        ("active directory",),
+    ),
+    (
+        r"kerberoast(?:ing)?|as[\s_-]*rep[\s_-]*roast|kerberos",
+        ("kerberos",),
+    ),
+    (
+        r"web[\s_-]*shell|webshell|一句话木马|网页木马",
+        ("webshell",),
+    ),
+    (
+        r"reverse[\s_-]*shell|反弹shell|反弹\s*shell",
+        ("reverse shell",),
+    ),
+    (
+        r"sql[\s_-]*inject(?:ion|or)?|(?<![a-z0-9])sqli(?![a-z0-9])|sql注入",
+        ("sql injection",),
+    ),
+    (
+        r"(?<![a-z0-9])xss(?![a-z0-9])|cross[\s_-]*site[\s_-]*scripting|跨站脚本",
+        ("xss",),
+    ),
+    (
+        r"(?<![a-z0-9])ssrf(?![a-z0-9])|server[\s_-]*side[\s_-]*request[\s_-]*forgery",
+        ("ssrf",),
+    ),
+    (
+        r"(?<![a-z0-9])osint(?![a-z0-9])|open[\s_-]*source[\s_-]*intelligence|开源情报",
+        ("osint",),
+    ),
+    (
+        r"exploit(?:s|ation|ing)?|exploitdb|漏洞利用",
+        ("exploit",),
+    ),
+    (
+        r"security(?:[\s_-]*tools?)?|网络安全|安全工具|安全研究|红队工具|渗透工具",
+        ("security tool",),
+    ),
+    (
+        r"penetration[\s_-]*testing|pentest(?:ing)?|渗透测试(?:工具)?|红队",
+        ("penetration testing",),
+    ),
+]
+
+_STOPWORDS = {
+    "a",
+    "an",
+    "the",
+    "for",
+    "to",
+    "of",
+    "in",
+    "on",
+    "and",
+    "or",
+    "with",
+    "that",
+    "this",
+    "can",
+    "could",
+    "would",
+    "should",
+    "do",
+    "does",
+    "did",
+    "is",
+    "are",
+    "be",
+    "been",
+    "me",
+    "my",
+    "i",
+    "we",
+    "you",
+    "some",
+    "any",
+    "good",
+    "best",
+    "useful",
+    "find",
+    "search",
+    "discover",
+    "recommend",
+    "recommendation",
+    "recommendations",
+    "need",
+    "needs",
+    "want",
+    "wants",
+    "looking",
+    "look",
+    "about",
+    "from",
+    "by",
+    "as",
+    "at",
+    "it",
+    "its",
+    "their",
+    "there",
+    "here",
+    "how",
+    "what",
+    "which",
+    "who",
+    "when",
+    "where",
+    "why",
+    "not",
+    "no",
+    "yes",
+    "please",
+    "thanks",
+    "like",
+    "similar",
+    "something",
+    "anything",
+    "open",
+    "source",
+    "github",
+    "repo",
+    "repository",
+    "repositories",
+    "plugins",
+    "plugin",
+    "extension",
+    "extensions",
+    "tools",
+    "tool",
+    "utility",
+    "utilities",
+    "app",
+    "apps",
+    "application",
+    "applications",
+    "program",
+    "programs",
+    "software",
+    "cli",
+    "command",
+    "command-line",
+    "line",
+    "web",
+    "website",
+    "http",
+    "https",
+    "network",
+}
+
+
+def _build_keyword_regex() -> tuple[re.Pattern[str], dict[str, tuple[str, ...]]]:
+    ordered = sorted(
+        enumerate(_KEYWORD_RULES), key=lambda item: len(item[1][0]), reverse=True
+    )
+    parts: list[str] = []
+    mapping: dict[str, tuple[str, ...]] = {}
+    for index, (_original_index, (pattern, keywords)) in enumerate(ordered):
+        name = f"k{index}"
+        parts.append(f"(?P<{name}>{pattern})")
+        mapping[name] = keywords
+    return re.compile("|".join(parts), re.IGNORECASE), mapping
+
+
+_KEYWORD_RE, _KEYWORD_GROUP_MAP = _build_keyword_regex()
+
+
+def extract_plugin_keywords(query: str) -> list[str]:
+    """Map a Chinese/English natural-language query to English search keywords."""
+
+    text = str(query or "")
+    keywords: list[str] = []
+    spans: list[tuple[int, int]] = []
+    for match in _KEYWORD_RE.finditer(text):
+        group = match.lastgroup
+        if group is None:
+            continue
+        spans.append((match.start(), match.end()))
+        for keyword in _KEYWORD_GROUP_MAP.get(group, ()):
+            if keyword not in keywords:
+                keywords.append(keyword)
+    pieces: list[str] = []
+    last = 0
+    for start, end in spans:
+        pieces.append(text[last:start])
+        last = end
+    pieces.append(text[last:])
+    remainder = " ".join(pieces)
+    for raw_token in re.findall(r"[A-Za-z][A-Za-z0-9_.+#-]*", remainder):
+        token = raw_token.lower().strip("._+#-")
+        if len(token) < 2 or token in _STOPWORDS or token in keywords:
+            continue
+        keywords.append(token)
+        if len(keywords) >= MAX_PLUGIN_KEYWORDS:
+            break
+    return keywords[:MAX_PLUGIN_KEYWORDS]
+
+
+def _quote_github_keyword(keyword: str) -> str:
+    if re.fullmatch(r"[a-z0-9_.+-]+", keyword):
+        return keyword
+    cleaned = keyword.replace('"', " ").strip()
+    return f'"{cleaned}"'
+
+
+def build_github_search_query(keywords: list[str]) -> str:
+    """Compose an official GitHub repository-search query for public repos."""
+
+    terms = " OR ".join(_quote_github_keyword(keyword) for keyword in keywords)
+    return f"{terms} is:public"
+
+
+def _safe_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _header_value(headers: Any, name: str) -> str:
+    if not headers:
+        return ""
+    try:
+        value = headers.get(name)
+        if value is not None:
+            return str(value)
+        lower_name = name.lower()
+        for key, item in headers.items():
+            if str(key).lower() == lower_name:
+                return str(item)
+    except Exception:
+        return ""
+    return ""
+
+
+def _github_error_message(response: Any) -> str:
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            message = str(payload.get("message") or "").strip()
+            if message:
+                return message[:300]
+    except Exception:
+        pass
+    try:
+        return str(getattr(response, "text", "") or "").strip()[:300]
+    except Exception:
+        return ""
+
+
+def _license_name(value: Any) -> str:
+    if isinstance(value, dict):
+        name = str(value.get("spdx_id") or value.get("name") or "").strip()
+        return name or "NOASSERTION"
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return "NOASSERTION"
+
+
+def _normalize_match_text(value: Any) -> str:
+    text = str(value or "").lower()
+    text = re.sub(r"[-_/]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_listing_repo(item: dict[str, Any]) -> bool:
+    """Filter curated link lists that are not runnable tool repositories."""
+
+    name = str(item.get("name") or "").strip().lower()
+    description = str(item.get("description") or "").strip().lower()
+    topics = {
+        str(topic).strip().lower()
+        for topic in (item.get("topics") or [])
+        if isinstance(topic, str)
+    }
+    return (
+        name.startswith("awesome-")
+        or "awesome-list" in topics
+        or description.startswith("a curated list")
+        or description.startswith("curated list")
+        or description.startswith("list of ")
+    )
+
+
+def _compatibility_hint(item: dict[str, Any]) -> tuple[str, Compatibility, str]:
+    """Estimate adapter fit from search metadata only; never a preflight claim."""
+
+    language = str(item.get("language") or "").strip()
+    lower = language.lower()
+    archived = bool(item.get("archived"))
+    base_hints: dict[str, tuple[Compatibility, str]] = {
+        "go": ("likely", "go_cli（初步估计，以接入预检为准）"),
+        "python": (
+            "unknown",
+            "python_cli（现有适配器要求仓库根目录 main.py，以接入预检为准）",
+        ),
+        "javascript": (
+            "likely",
+            "node_cli（需 package.json 入口，以接入预检为准）",
+        ),
+        "typescript": (
+            "likely",
+            "node_cli（需 package.json 入口，以接入预检为准）",
+        ),
+        "dockerfile": ("likely", "dockerfile（初步估计，以接入预检为准）"),
+    }
+    if archived:
+        base = base_hints.get(lower)
+        hint = (
+            f"{base[1]}；仓库已归档，以接入预检为准"
+            if base is not None
+            else "仓库已归档，适配方式待接入预检确认"
+        )
+        return (
+            hint,
+            "needs_adapter",
+            "仓库已归档，可能需要适配（初步估计，以接入预检为准）",
+        )
+    if lower in base_hints:
+        compatibility, hint = base_hints[lower]
+        if compatibility == "likely":
+            label = "初步判断可能兼容，以接入预检为准"
+        else:
+            label = "可能需要适配（初步估计，以接入预检为准）"
+        return hint, compatibility, label
+    if lower:
+        return (
+            f"暂无确认的自动适配器（{language}），可能需要人工适配（以接入预检为准）",
+            "needs_adapter",
+            "可能需要适配（初步估计，以接入预检为准）",
+        )
+    return (
+        "适配方式待接入预检识别",
+        "unknown",
+        "兼容性未知，以接入预检为准",
+    )
+
+
+def _match_reason(item: dict[str, Any], keywords: list[str]) -> str:
+    fields = {
+        "名称": _normalize_match_text(item.get("name")),
+        "描述": _normalize_match_text(item.get("description")),
+        "topics": _normalize_match_text(
+            " ".join(
+                str(topic) for topic in (item.get("topics") or []) if isinstance(topic, str)
+            )
+        ),
+    }
+    matched: list[str] = []
+    matched_fields: set[str] = set()
+    for keyword in keywords:
+        needle = _normalize_match_text(keyword)
+        if not needle:
+            continue
+        hit_fields = [
+            field_name
+            for field_name, haystack in fields.items()
+            if needle in haystack
+        ]
+        if hit_fields:
+            matched.append(keyword)
+            matched_fields.update(hit_fields)
+    if matched:
+        where = "/".join(
+            name for name in ("名称", "描述", "topics") if name in matched_fields
+        )
+        return f"{where}命中关键词：{'、'.join(matched[:6])}（基于仓库公开元数据）"
+    return "名称/描述/topics 未发现与关键词的直接重叠；结果来自 GitHub 搜索排序"
+
+
 def _github_headers() -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
@@ -655,6 +1148,7 @@ class GitHubToolService:
         self.jobs_dir = self.cache_dir / "jobs"
         self.metadata_dir = self.cache_dir / "metadata"
         self.registry_path = self.cache_dir / "registry.json"
+        self.install_requests_path = self.cache_dir / "install_requests.json"
         for directory in (
             self.cache_dir,
             self.repos_dir,
@@ -666,8 +1160,11 @@ class GitHubToolService:
         self._lock = threading.RLock()
         self._jobs: dict[str, OnboardingJob] = {}
         self._tools: dict[str, ToolManifest] = {}
+        self._install_requests: list[PluginInstallRequest] = []
+        self._recent_plugin_candidates: dict[str, dict[str, float]] = {}
         self._load_registry()
         self._load_jobs()
+        self._load_install_requests()
         self._seed_metadata_cache()
 
     def _load_jobs(self) -> None:
@@ -712,6 +1209,38 @@ class GitHubToolService:
                 continue
             self._upgrade_manifest(manifest)
             self._tools[manifest.id] = manifest
+
+    def _load_install_requests(self) -> None:
+        path = self.install_requests_path
+        if not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        items = raw.get("requests") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return
+        loaded: list[PluginInstallRequest] = []
+        for item in items:
+            try:
+                loaded.append(PluginInstallRequest.model_validate(item))
+            except Exception:
+                continue
+        loaded.sort(
+            key=lambda request: (request.created_at, request.id),
+            reverse=True,
+        )
+        self._install_requests = loaded
+
+    def _save_install_requests(self) -> None:
+        _write_json(
+            self.install_requests_path,
+            [
+                request.model_dump(mode="json")
+                for request in self._install_requests
+            ],
+        )
 
     def _upgrade_manifest(self, manifest: ToolManifest) -> None:
         try:
@@ -874,6 +1403,380 @@ class GitHubToolService:
         if effective <= 0:
             return []
         return jobs[:effective]
+
+    # ------------------------------------------------------------------ plugin discovery
+    def _search_github_public_repositories(
+        self, search_query: str, limit: int
+    ) -> dict[str, Any]:
+        """Call GitHub's official repository search API with real failures."""
+
+        try:
+            with httpx.Client(
+                timeout=25.0,
+                follow_redirects=True,
+                trust_env=False,
+                proxy=_github_proxy(),
+            ) as client:
+                response = client.get(
+                    GITHUB_SEARCH_URL,
+                    headers=_github_headers(),
+                    params={"q": search_query, "per_page": limit},
+                )
+        except httpx.TimeoutException as exc:
+            raise GitHubDiscoveryError(
+                "GitHub 搜索请求超时，请稍后重试或检查 GITHUB_PROXY/HTTPS_PROXY 设置",
+                status_code=504,
+            ) from exc
+        except Exception as exc:
+            raise GitHubDiscoveryError(
+                f"GitHub 搜索请求失败：{type(exc).__name__}: {exc}",
+                status_code=502,
+            ) from exc
+
+        status = _safe_int(getattr(response, "status_code", 0))
+        if status != 200:
+            message = _github_error_message(response)
+            headers = getattr(response, "headers", {}) or {}
+            remaining = _header_value(headers, "x-ratelimit-remaining")
+            retry_after = _header_value(headers, "retry-after")
+            lowered = message.lower()
+            rate_limited = (
+                status == 429
+                or remaining == "0"
+                or "rate limit" in lowered
+                or "secondary rate" in lowered
+            )
+            if rate_limited:
+                retry_hint = (
+                    f"（建议等待 {retry_after} 秒）" if retry_after.strip() else ""
+                )
+                raise GitHubDiscoveryError(
+                    f"GitHub 搜索触发限流（HTTP {status}）：{message or 'rate limit exceeded'}。"
+                    f"请设置 GITHUB_TOKEN 后重试{retry_hint}，或等待限流窗口重置。",
+                    status_code=429,
+                )
+            if status == 403:
+                raise GitHubDiscoveryError(
+                    f"GitHub 搜索被拒绝（HTTP 403）：{message or 'forbidden'}。"
+                    "请检查 GITHUB_TOKEN 是否有效，或设置令牌后重试。",
+                    status_code=502,
+                )
+            raise GitHubDiscoveryError(
+                f"GitHub 搜索失败（HTTP {status}）：{message or 'unexpected response'}",
+                status_code=502,
+            )
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise GitHubDiscoveryError(
+                "GitHub 搜索返回了无法解析的 JSON 响应", status_code=502
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise GitHubDiscoveryError(
+                "GitHub 搜索响应缺少 items 列表", status_code=502
+            )
+        return payload
+
+    def _installed_tool_map(self) -> dict[str, str]:
+        """Map normalized repo URLs to the best registered external tool id."""
+
+        manifests = sorted(
+            self.list_tools(),
+            key=lambda tool: (
+                not tool.enabled,
+                tool.status != "ready",
+                tool.id,
+            ),
+        )
+        installed: dict[str, str] = {}
+        for tool in manifests:
+            key = tool.repo_url.strip().rstrip("/").lower()
+            if key and key not in installed:
+                installed[key] = tool.id
+        return installed
+
+    @staticmethod
+    def _candidate_from_github_item(
+        item: dict[str, Any],
+        keywords: list[str],
+        existing_tool_id: str | None,
+    ) -> GitHubCandidate | None:
+        if item.get("private") is True:
+            return None
+        if _is_listing_repo(item):
+            return None
+        visibility = str(item.get("visibility") or "public").strip().lower()
+        if visibility not in {"", "public"}:
+            return None
+        raw_full_name = str(item.get("full_name") or "").strip()
+        raw_url = str(
+            item.get("html_url") or f"https://github.com/{raw_full_name}"
+        ).strip()
+        try:
+            repo_url, owner, repo = parse_github_url(raw_url)
+        except ValueError:
+            return None
+        full_name = raw_full_name
+        if full_name.lower() != f"{owner}/{repo}".lower():
+            full_name = f"{owner}/{repo}"
+        raw_id = item.get("id")
+        candidate_id = (
+            str(raw_id).strip()
+            if raw_id is not None and str(raw_id).strip()
+            else repo_url
+        )
+        raw_topics = item.get("topics")
+        topics: list[str] = []
+        if isinstance(raw_topics, list):
+            for topic in raw_topics:
+                if isinstance(topic, str) and topic.strip() and topic.strip() not in topics:
+                    topics.append(topic.strip())
+        hint, compatibility, label = _compatibility_hint(item)
+        return GitHubCandidate(
+            id=candidate_id,
+            name=str(item.get("name") or repo).strip() or repo,
+            full_name=full_name,
+            repo_url=repo_url,
+            description=str(item.get("description") or "").strip(),
+            stars=_safe_int(item.get("stargazers_count")),
+            forks=_safe_int(item.get("forks_count")),
+            language=str(item.get("language") or "").strip(),
+            license=_license_name(item.get("license")),
+            default_branch=str(item.get("default_branch") or "main").strip() or "main",
+            updated_at=str(item.get("updated_at") or "").strip(),
+            pushed_at=str(item.get("pushed_at") or "").strip(),
+            topics=topics,
+            archived=bool(item.get("archived")),
+            adapter_hint=hint,
+            compatibility=compatibility,
+            compatibility_label=label,
+            match_reason=_match_reason(item, keywords),
+            already_installed=existing_tool_id is not None,
+            existing_tool_id=existing_tool_id,
+        )
+
+    def discover_github_plugins(
+        self,
+        query: str,
+        limit: int = 5,
+        *,
+        session_id: str | None = None,
+        remember: bool = False,
+    ) -> GitHubDiscoveryResponse:
+        """Discover public GitHub repositories for a natural-language plugin need."""
+
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query must not be empty")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
+            raise ValueError("limit must be an integer between 1 and 20")
+        raw_query = query.strip()
+        keywords = extract_plugin_keywords(raw_query)
+        if not keywords:
+            raise ValueError(
+                "无法从查询中提取可用的英文检索词，请描述插件用途"
+                "（例如：SMB 枚举、端口转发、目录爆破）"
+            )
+        search_query = build_github_search_query(keywords)
+        payload = self._search_github_public_repositories(search_query, limit)
+        installed = self._installed_tool_map()
+        candidates: list[GitHubCandidate] = []
+        for item in payload.get("items", [])[:limit]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                normalized, _owner, _repo = parse_github_url(
+                    str(
+                        item.get("html_url")
+                        or f"https://github.com/{item.get('full_name') or ''}"
+                    ).strip()
+                )
+            except ValueError:
+                normalized = ""
+            existing_tool_id = installed.get(normalized.lower()) if normalized else None
+            candidate = self._candidate_from_github_item(
+                item, keywords, existing_tool_id
+            )
+            if candidate is not None:
+                candidates.append(candidate)
+        if remember:
+            self.remember_recent_plugin_candidates(
+                session_id, [candidate.repo_url for candidate in candidates]
+            )
+        return GitHubDiscoveryResponse(
+            query=raw_query,
+            search_query=search_query,
+            keywords=keywords,
+            total_count=_safe_int(payload.get("total_count")),
+            candidates=candidates,
+        )
+
+    @staticmethod
+    def _plugin_session_key(session_id: str | None) -> str:
+        value = str(session_id).strip() if session_id is not None else ""
+        return value or "__default__"
+
+    def remember_recent_plugin_candidates(
+        self, session_id: str | None, repo_urls: list[str]
+    ) -> None:
+        now = time.monotonic()
+        key = self._plugin_session_key(session_id)
+        with self._lock:
+            bucket = self._recent_plugin_candidates.setdefault(key, {})
+            for url, recorded_at in list(bucket.items()):
+                if now - recorded_at > RECENT_PLUGIN_SEARCH_TTL_S:
+                    bucket.pop(url, None)
+            for repo_url in repo_urls:
+                try:
+                    normalized, _owner, _repo = parse_github_url(repo_url)
+                except ValueError:
+                    continue
+                bucket.pop(normalized, None)
+                bucket[normalized] = now
+            while len(bucket) > MAX_RECENT_PLUGIN_CANDIDATES:
+                oldest = next(iter(bucket), None)
+                if oldest is None:
+                    break
+                bucket.pop(oldest, None)
+
+    def is_recent_plugin_candidate(
+        self,
+        session_id: str | None,
+        repo_url: str,
+        *,
+        ttl_s: float = RECENT_PLUGIN_SEARCH_TTL_S,
+    ) -> bool:
+        """Whether a repo URL was really returned to this session recently."""
+
+        try:
+            normalized, _owner, _repo = parse_github_url(str(repo_url or ""))
+        except ValueError:
+            return False
+        key = self._plugin_session_key(session_id)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._recent_plugin_candidates.get(key)
+            if not bucket:
+                return False
+            recorded_at = bucket.get(normalized)
+            if recorded_at is None:
+                return False
+            if now - recorded_at > ttl_s:
+                bucket.pop(normalized, None)
+                return False
+            return True
+
+    # ------------------------------------------------------------------ plugin install requests
+    def _find_install_request(self, request_id: str) -> PluginInstallRequest:
+        for request in self._install_requests:
+            if request.id == request_id:
+                return request
+        raise KeyError(request_id)
+
+    def _sync_install_request(self, request: PluginInstallRequest) -> bool:
+        if request.status != "installing" or not request.job_id:
+            return False
+        try:
+            job = self.get_job(request.job_id)
+        except KeyError:
+            return False
+        if job.status == "failed":
+            request.status = "failed"
+            request.error = job.error or "onboarding failed"
+            return True
+        return False
+
+    def create_install_request(
+        self,
+        *,
+        repo_url: str,
+        query: str = "",
+        reason: str = "",
+        source: InstallRequestSource = "user",
+        session_id: str | None = None,
+    ) -> PluginInstallRequest:
+        """Persist a pending approval request without starting any job."""
+
+        normalized, owner, repo = parse_github_url(repo_url)
+        if source not in {"user", "agent"}:
+            raise ValueError("source must be 'user' or 'agent'")
+        clean_session = str(session_id).strip() if session_id is not None else None
+        request = PluginInstallRequest(
+            id=f"req-{uuid.uuid4().hex[:12]}",
+            repo_url=normalized,
+            full_name=f"{owner}/{repo}",
+            query=str(query or "").strip(),
+            reason=str(reason or "").strip(),
+            source=source,
+            session_id=clean_session or None,
+            status="pending",
+            job_id=None,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            decided_at=None,
+            error="",
+        )
+        with self._lock:
+            self._install_requests.insert(0, request)
+            self._save_install_requests()
+        return request.model_copy(deep=True)
+
+    def list_install_requests(self) -> list[PluginInstallRequest]:
+        with self._lock:
+            changed = False
+            for request in self._install_requests:
+                if self._sync_install_request(request):
+                    changed = True
+            if changed:
+                self._save_install_requests()
+            return [request.model_copy(deep=True) for request in self._install_requests]
+
+    def approve_install_request(self, request_id: str) -> PluginInstallRequest:
+        """Start the existing onboarding pipeline for an approved pending request."""
+
+        with self._lock:
+            request = self._find_install_request(request_id)
+            if self._sync_install_request(request):
+                self._save_install_requests()
+            if request.status == "installing":
+                return request.model_copy(deep=True)
+            if request.status != "pending":
+                raise ValueError(
+                    f"install request is {request.status} and cannot be approved"
+                )
+            try:
+                job = self.start_onboarding(request.repo_url)
+            except Exception as exc:
+                request.status = "failed"
+                request.error = str(exc) or type(exc).__name__
+                request.decided_at = datetime.now(timezone.utc).isoformat()
+                self._save_install_requests()
+                raise GitHubDiscoveryError(
+                    f"启动插件接入失败：{request.error}", status_code=502
+                ) from exc
+            request.status = "installing"
+            request.job_id = job.id
+            request.decided_at = datetime.now(timezone.utc).isoformat()
+            request.error = ""
+            self._save_install_requests()
+            return request.model_copy(deep=True)
+
+    def reject_install_request(
+        self, request_id: str, reason: str = ""
+    ) -> PluginInstallRequest:
+        with self._lock:
+            request = self._find_install_request(request_id)
+            if self._sync_install_request(request):
+                self._save_install_requests()
+            if request.status == "rejected":
+                return request.model_copy(deep=True)
+            if request.status != "pending":
+                raise ValueError(
+                    f"install request is {request.status} and cannot be rejected"
+                )
+            request.status = "rejected"
+            request.decided_at = datetime.now(timezone.utc).isoformat()
+            request.error = str(reason or "").strip()
+            self._save_install_requests()
+            return request.model_copy(deep=True)
 
     def start_onboarding(self, repo_url: str) -> OnboardingJob:
         normalized, owner, repo = parse_github_url(repo_url)

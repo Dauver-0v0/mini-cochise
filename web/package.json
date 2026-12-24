@@ -1,7 +1,7 @@
 {
   "name": "mini-cochise-web",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.6.4",
   "type": "module",
   "scripts": {
     "dev": "vite",

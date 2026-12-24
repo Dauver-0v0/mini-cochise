@@ -333,11 +333,20 @@ def test_qa_rejects_tools_recon_team_and_immutable_permission(tmp_path):
         assert created.status_code == 201, created.text
         sid = created.json()["id"]
 
-        # permission_mode cannot be patched.
+        # qa stays a read-only session type: it can neither leave qa nor be
+        # re-entered from a regular session.
         patched = client.patch(
             f"/api/sessions/{sid}", json={"permission_mode": "full"}
         )
-        assert patched.status_code == 422
+        assert patched.status_code == 400
+        assert client.patch(
+            f"/api/sessions/{sid}", json={"permission_mode": "sandbox"}
+        ).status_code == 400
+        same_mode = client.patch(
+            f"/api/sessions/{sid}", json={"permission_mode": "qa"}
+        )
+        assert same_mode.status_code == 200
+        assert same_mode.json()["permission_mode"] == "qa"
         # team_enabled cannot be enabled on qa; other visible fields can change.
         assert (
             client.patch(f"/api/sessions/{sid}", json={"team_enabled": True}).status_code
